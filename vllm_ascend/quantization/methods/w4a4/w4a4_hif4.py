@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from itertools import accumulate
-
 import torch
 import torch.nn.functional as F
 import torch_npu
@@ -11,6 +9,7 @@ from vllm.logger import init_logger
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.triton.dequantize_hif4_weight import dequantize_active_hif4
 
 from ..base import AscendLinearScheme, AscendMoEScheme, QuantType
 from ..registry import register_scheme
@@ -68,21 +67,20 @@ def fake_quantize_hif4(x: torch.Tensor) -> torch.Tensor:
 def _expert_linear(
     mlp_input: MoEMlpComputeInput, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor
 ) -> torch.Tensor:
-    """Expand one participating expert at a time to keep peak device memory bounded."""
-    boundaries = mlp_input.group_list.tolist()
-    if mlp_input.group_list_type == 1:
-        boundaries = list(accumulate(boundaries))
-    elif mlp_input.group_list_type != 0:
-        raise ValueError(f"HiF4 simulation requires a dense expert group list, got {mlp_input.group_list_type}")
+    """Decode active HiF4 experts and dispatch one BF16 grouped matmul."""
+    if x.shape[0] == 0:
+        return x.new_empty((0, weight.shape[1]))
 
-    out = x.new_zeros((x.shape[0], weight.shape[1]))
-    start = 0
-    for expert_id, end in enumerate(boundaries):
-        if end > start:
-            expert_weight = dequantize_hif4_weight(weight[expert_id], scale[expert_id], x.dtype)
-            out[start:end] = F.linear(x[start:end], expert_weight)
-        start = end
-    return out
+    groups = mlp_input.group_list
+    decoded = dequantize_active_hif4(weight, scale, groups, mlp_input.group_list_type, x.dtype)
+    return torch_npu.npu_grouped_matmul(
+        x=[x],
+        weight=[decoded.transpose(1, 2)],
+        split_item=2,
+        group_type=0,
+        group_list_type=mlp_input.group_list_type,
+        group_list=groups,
+    )[0]
 
 
 @register_scheme("W4A4_HIFP4", "moe")
