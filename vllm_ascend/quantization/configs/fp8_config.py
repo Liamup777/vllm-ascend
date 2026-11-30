@@ -1,7 +1,9 @@
+import re
 from typing import Optional
 
 import torch
 from compressed_tensors.quantization import QuantizationArgs
+from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
@@ -10,9 +12,11 @@ from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 from vllm.models.deepseek_v4 import DeepseekV4FP8Config
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import FP8_METHOD
 
 from ..methods import get_scheme_class
+from ..methods.w4a4.w4a4_hif4 import AscendHiF4RoutedExpertMethod
 from ..utils import is_fused_moe_layer
 
 QUANTIZATION_SCHEME_MAP_TYPE = dict[str, dict[str, QuantizationArgs] | None]
@@ -149,6 +153,15 @@ class AscendDeepseekV4FP8Config(DeepseekV4FP8Config):
             return quant_method
         if is_fused_moe_layer(layer):
             if self.expert_dtype == "fp4":
+                if self.moe_quant_algo == "HIF4":
+                    model_config = get_current_vllm_config().model_config
+                    layer_index = re.search(r"(?:^|\.)layers\.(\d+)\.", prefix)
+                    if model_config.hf_config.model_type != "deepseek_v41":
+                        raise ValueError("Packed HiF4 routed experts require a DeepSeek V4.1 checkpoint")
+                    if layer_index and int(layer_index[1]) < model_config.hf_text_config.num_hidden_layers:
+                        if getattr(get_ascend_config(), "mix_placement", False):
+                            raise ValueError("Packed HiF4 routed experts require separate shared experts")
+                        return AscendFusedMoEMethod(AscendHiF4RoutedExpertMethod(), layer.moe_config)
                 scheme_class = get_scheme_class(FP8_METHOD, "ds_w4a8_moe")
                 assert scheme_class is not None, f"No scheme registered for {FP8_METHOD}/ds_w4a8_moe"
             else:
