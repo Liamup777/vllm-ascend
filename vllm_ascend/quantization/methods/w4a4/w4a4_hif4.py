@@ -73,7 +73,7 @@ def _expert_linear(
 
     groups = mlp_input.group_list
     decoded = dequantize_active_hif4(weight, scale, groups, mlp_input.group_list_type, x.dtype)
-    return torch_npu.npu_grouped_matmul(
+    output = torch_npu.npu_grouped_matmul(
         x=[x],
         weight=[decoded.transpose(1, 2)],
         split_item=2,
@@ -81,6 +81,12 @@ def _expert_linear(
         group_list_type=mlp_input.group_list_type,
         group_list=groups,
     )[0]
+    # Routing may retain padded rows outside the final expert's segment.
+    # GroupedMatmul leaves these rows unwritten. Match the zero-filled
+    # reference output using a device-side mask.
+    valid_rows = groups.sum() if mlp_input.group_list_type == 1 else groups[-1]
+    padding = torch.arange(x.shape[0], device=x.device) >= valid_rows
+    return output.masked_fill_(padding.unsqueeze(1), 0)
 
 
 @register_scheme("W4A4_HIFP4", "moe")
