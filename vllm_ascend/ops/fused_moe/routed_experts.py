@@ -615,6 +615,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             sync_lora_context(self.quant_method, lora_context)
 
         num_source_tokens = hidden_states.shape[0]
+        if isinstance(moe_comm_method, AllGatherCommImpl):
+            scheme = getattr(self.quant_method, "quant_method", None)
+            simulate_dispatch = getattr(type(scheme), "simulate_dispatch", None)
+            if simulate_dispatch is not None:
+                hidden_states = simulate_dispatch(hidden_states)
         prepare_output = moe_comm_method.prepare(
             hidden_states=hidden_states,
             router_logits=router_logits,

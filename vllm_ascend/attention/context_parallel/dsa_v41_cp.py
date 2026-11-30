@@ -33,6 +33,7 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+from vllm_ascend.models.deepseek_v41.quantization import apply_projection
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
@@ -673,7 +674,8 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         c2_metadata = local_metadata.swa.c2_metadata
         compressor = attn.compressor
         hidden_states_fp32 = hidden_states.float()
-        kv, scores = compressor.wkv(hidden_states_fp32), compressor.wgate(hidden_states_fp32)
+        kv = apply_projection(compressor.wkv, hidden_states_fp32)
+        scores = apply_projection(compressor.wgate, hidden_states_fp32)
         send_kv_scores = kv.new_zeros((c2_metadata.send_token_indices.numel(), 2 * compressor.width))
         if hidden_states.shape[0]:
             send_kv_scores.copy_(

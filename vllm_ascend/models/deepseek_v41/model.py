@@ -929,7 +929,9 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
                 ),
             )
         self.compressor = (
-            DeepseekV41Compressor(config, role.compress_ratio, vllm_config, f"{prefix}.compressor")
+            DeepseekV41Compressor(
+                config, role.compress_ratio, vllm_config, f"{prefix}.compressor", quant_config=quant_config
+            )
             if role.is_kv_source
             else None
         )

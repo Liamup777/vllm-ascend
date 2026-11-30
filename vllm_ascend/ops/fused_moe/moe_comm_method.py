@@ -165,6 +165,9 @@ class MoECommMethod(ABC):
         else:
             mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
 
+        simulate_combine = getattr(type(quant_method), "simulate_combine", None)
+        if simulate_combine is not None:
+            mlp_output = simulate_combine(mlp_output)
         before_combine_evt = maybe_record_event()
         routed_out = self.token_dispatcher.token_combine(
             hidden_states=mlp_output,

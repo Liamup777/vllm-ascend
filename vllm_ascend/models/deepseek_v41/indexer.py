@@ -8,6 +8,7 @@ from typing import cast
 import torch
 import torch_npu
 from torch import nn
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
@@ -21,6 +22,8 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
+from vllm_ascend.models.deepseek_v41.hif4_indexer import run_hif4_indexer
+from vllm_ascend.models.deepseek_v41.quantization import get_modelslim_description, make_projection
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
@@ -31,11 +34,14 @@ from vllm_ascend.ops.triton.quantize_indexer_query import (
     quantize_indexer_query,
 )
 from vllm_ascend.ops.triton.quantize_mxfp4_indexer import quantize_mxfp4_indexer
+from vllm_ascend.quantization.methods.w4a4.w4a4_hif4 import fake_quantize_hif4
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
     wait_for_device_metadata,
 )
+
+logger = init_logger(__name__)
 
 _QW_FLASH_SHAPE = (5120, 1280, 32, 128, 64)
 
@@ -62,6 +68,14 @@ class DeepseekV41Indexer(nn.Module):
         super().__init__()
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        self.hif4_simulation = get_modelslim_description(quant_config, prefix, "quant_type") == "QK_HIF4_DYNAMIC"
+        if self.hif4_simulation:
+            logger.info_once("HiF4 simulation uses HiF4-rounded Indexer Q/K and a BF16 cache")
+            parallel = vllm_config.parallel_config
+            if not vllm_config.model_config.enforce_eager:
+                raise ValueError("The HiF4 Indexer simulation requires --enforce-eager")
+            if parallel.pipeline_parallel_size != 1 or parallel.prefill_context_parallel_size != 1:
+                raise ValueError("The HiF4 Indexer simulation requires PP=1 and PCP=1")
         self.compress_ratio = compress_ratio
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
@@ -81,19 +95,24 @@ class DeepseekV41Indexer(nn.Module):
             prefix=f"{prefix}.wq_b",
             return_bias=False,
         )
+        weights_prefix = f"{prefix}.weights_proj"
+        weights_quant = (
+            quant_config if get_modelslim_description(quant_config, weights_prefix, "weight") == "W8A8_MXFP8" else None
+        )
         self.weights_proj = ReplicatedLinear(
             config.hidden_size,
             self.n_heads,
             bias=False,
-            quant_config=None,
-            prefix=f"{prefix}.weights_proj",
+            quant_config=weights_quant,
+            prefix=weights_prefix,
             return_bias=False,
         )
         self.fused_prologue_qw = None
         shape = (config.hidden_size, config.q_lora_rank, self.n_heads, self.width, self.rope_width)
         # The QW kernel is specialized for this Flash shape. Other shapes use the standard indexer projections.
         if (
-            self.packed_cache_ops is not None
+            not self.hif4_simulation
+            and self.packed_cache_ops is not None
             and shape == _QW_FLASH_SHAPE
             and self.weights_proj.weight.dtype == torch.bfloat16
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
@@ -102,11 +121,12 @@ class DeepseekV41Indexer(nn.Module):
 
             self.fused_prologue_qw = indexer_prologue_qw
         if owns_k:
-            self.wk = nn.Linear(
+            self.wk = make_projection(
                 config.head_dim,
                 self.width,
-                bias=False,
                 dtype=torch.bfloat16,
+                quant_config=quant_config,
+                prefix=f"{prefix}.wk",
             )
             self.k_norm = RMSNorm(self.width, eps=config.rms_norm_eps, dtype=torch.bfloat16)
             self.k_cache = DeepseekV41CacheLayer(
@@ -116,6 +136,7 @@ class DeepseekV41Indexer(nn.Module):
                     block_size=vllm_config.cache_config.block_size,
                     head_size=self.width,
                     compress_ratio=compress_ratio,
+                    hif4_simulation=self.hif4_simulation,
                 ),
             )
             self.k_cache_folded = (
@@ -124,7 +145,7 @@ class DeepseekV41Indexer(nn.Module):
                     f"{prefix}.k_cache_folded",
                     make_folded_index_cache_spec(block_size=vllm_config.cache_config.block_size),
                 )
-                if is_candidate_source and uses_a5_packed_cache()
+                if is_candidate_source and uses_a5_packed_cache() and not self.hif4_simulation
                 else None
             )
 
@@ -154,6 +175,9 @@ class DeepseekV41Indexer(nn.Module):
         DeviceOperator.apply_partial_rotary_inplace(key, cos, sin, start=self.width - self.rope_width, end=self.width)
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
+        if self.hif4_simulation:
+            scatter_cache_sk(k_cache, slots, fake_quantize_hif4(key))
+            return
         if self.packed_cache_ops is not None:
             self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
             if self.k_cache_folded is not None:
@@ -288,6 +312,24 @@ class DeepseekV41Indexer(nn.Module):
                 candidates = torch.full(candidate_shape, -1, dtype=torch.int32, device=query.device)
             return selected, candidates
 
+        if self.hif4_simulation:
+            return run_hif4_indexer(
+                query,
+                weights,
+                positions,
+                source_cache[0],
+                source_metadata,
+                topk=topk,
+                compress_ratio=self.compress_ratio,
+                is_candidate_source=is_candidate_source,
+                uses_candidate_filter=uses_candidate_filter,
+                candidate_topk_blocks=candidate_topk_blocks,
+                candidate_block_size=candidate_block_size,
+                candidates=candidates,
+                candidate_lengths=candidate_lengths,
+                topk_lengths=topk_lengths,
+                indices_output=indices_output,
+            )
         if self.packed_cache_ops is not None:
             return self.packed_cache_ops.run_a5_indexer(
                 query,

@@ -12,18 +12,27 @@ from vllm.v1.kv_cache_interface import CircularBufferSpec
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
 from vllm_ascend.core.kv_cache_interface import AscendCircularBufferSpec
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS, uses_a5_packed_cache
+from vllm_ascend.models.deepseek_v41.quantization import apply_projection, make_projection
 
 
 class DeepseekV41Compressor(nn.Module):
-    def __init__(self, config, ratio, vllm_config=None, prefix="compressor"):
+    def __init__(self, config, ratio, vllm_config=None, prefix="compressor", quant_config=None):
         super().__init__()
         self.ratio = ratio
         self.width = config.head_dim
         dim = config.hidden_size
-        self.wkv = nn.Linear(dim, self.width, bias=False, dtype=torch.float32 if ratio == 2 else torch.bfloat16)
+        self.wkv = make_projection(
+            dim,
+            self.width,
+            dtype=torch.float32 if ratio == 2 else torch.bfloat16,
+            quant_config=quant_config,
+            prefix=f"{prefix}.wkv",
+        )
         self.norm = RMSNorm(self.width, eps=config.rms_norm_eps, dtype=torch.bfloat16)
         if ratio == 2:
-            self.wgate = nn.Linear(dim, self.width, bias=False, dtype=torch.float32)
+            self.wgate = make_projection(
+                dim, self.width, dtype=torch.float32, quant_config=quant_config, prefix=f"{prefix}.wgate"
+            )
             # Allocate persistent output before memory profiling, so its footprint
             # is included in the cache budget rather than added after allocation.
             if vllm_config is not None:
@@ -75,4 +84,4 @@ class DeepseekV41Compressor(nn.Module):
 
     def forward(self, x):
         """Project an uncompressed source; ratio-2 uses ``pool_projected``."""
-        return self.norm(self.wkv(x))
+        return self.norm(apply_projection(self.wkv, x))

@@ -43,6 +43,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+from vllm_ascend.models.deepseek_v41.quantization import apply_projection
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -529,7 +530,7 @@ class AscendDSAV41Impl:
         )
 
     def _quantize_indexer_query(self, attn, prepared, metadata):
-        if not self._should_quantize_indexer(prepared, metadata):
+        if not self._should_quantize_indexer(prepared, metadata) or getattr(attn.indexer, "hif4_simulation", False):
             return
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
@@ -630,8 +631,8 @@ class AscendDSAV41Impl:
             # Finish the input cast before query quantization starts on the
             # auxiliary stream, so the WKV matmul can overlap that quantization.
             self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-            kv = compressor.wkv(hidden_states_fp32)
-            score = compressor.wgate(hidden_states_fp32)
+            kv = apply_projection(compressor.wkv, hidden_states_fp32)
+            score = apply_projection(compressor.wgate, hidden_states_fp32)
             latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin
@@ -685,7 +686,11 @@ class AscendDSAV41Impl:
         context = get_forward_context().no_compile_layers
         source_layer = context[self.index_k_source_prefix]
         source_cache = source_layer.kv_cache
-        if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
+        if (
+            self.role.uses_candidate_filter
+            and getattr(attn.indexer, "packed_cache_ops", None) is not None
+            and not getattr(attn.indexer, "hif4_simulation", False)
+        ):
             folded_name = self.index_k_source_prefix + "_folded"
             folded_cache = context[folded_name].kv_cache
             source_cache = (*source_cache, folded_cache)
@@ -1756,7 +1761,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         text_config = self.vllm_config.model_config.hf_text_config
         index_topk = int(_config_value(text_config, "index_topk"))
-        if self._supports_device_ops and req.cache_kind == "index_k":
+        if self._supports_device_ops and req.cache_kind == "index_k" and self.kv_cache_spec.dtype != torch.bfloat16:
             residual = req.cmp_residual
 
             if self._uses_a5_packed_cache:

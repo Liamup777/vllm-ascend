@@ -86,8 +86,14 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio):
     )
 
 
-def make_index_cache_spec(*, block_size, head_size, compress_ratio):
-    if uses_a5_packed_cache():
+def make_index_cache_spec(*, block_size, head_size, compress_ratio, hif4_simulation=False):
+    if hif4_simulation:
+        dtype = torch.bfloat16
+        # Keep the existing key/scale cache interface. The reference scorer
+        # reads dequantized key rows and has no separate scale payload.
+        scale_dim = 1
+        scale_dtype = torch.uint8
+    elif uses_a5_packed_cache():
         if head_size != INDEX_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {INDEX_HEAD_DIM}, got {head_size}")
         scale_dim = head_size // 32
