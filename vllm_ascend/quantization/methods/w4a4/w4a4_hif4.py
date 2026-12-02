@@ -9,103 +9,12 @@ from vllm.logger import init_logger
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-from vllm_ascend.ops.triton.dequantize_hif4_weight import dequantize_active_hif4
+from vllm_ascend.ops.triton.hif4_dequant import dequantize_hif4_active
+from vllm_ascend.quantization.hif4 import _HIF4_BLOCK_SIZE, convert_hif4_scale_layout, quant_dequant_hif4
 
 from ..base import AscendMoEScheme, QuantType
 
 logger = init_logger(__name__)
-
-_HIF4_BLOCK_SIZE = 64
-_HIF4_SCALE_MIN_EXP = -48
-
-
-# From Ascend-Quant/vllm-ascend Qwen235B, commit 671678d970ad21f9e7dad9b624c64a3f19d65522.
-def quant_dequant_hif4(x: torch.Tensor, quant_type: str = "hifx4", axe: int = -1) -> torch.Tensor:
-    """Simulate a HiF4 quantize-dequantize round trip along ``axe``.
-
-    HiF4 uses one three-level scale hierarchy per 64 values. The selected
-    dimension is padded to a complete group for quantization and cropped back
-    afterwards. Padding is deliberately handled here rather than in the core
-    kernel, which keeps the kernel layout simple and supports non-multiple
-    attention head sizes.
-    """
-    del quant_type  # Kept for compatibility with existing callers.
-    if x.ndim == 0:
-        raise ValueError("HiF4 pseudo quantization requires a tensor with at least one dimension")
-    if not -x.ndim <= axe < x.ndim:
-        raise IndexError(f"HiF4 quantization axis {axe} is out of range for a {x.ndim}D tensor")
-    if not x.is_floating_point():
-        raise TypeError(f"HiF4 pseudo quantization requires a floating-point tensor, got {x.dtype}")
-    if x.numel() == 0:
-        return x
-
-    axis = axe % x.ndim
-    original_size = x.shape[axis]
-    x_last = x.movedim(axis, -1) if axis != x.ndim - 1 else x
-    padding = (-original_size) % _HIF4_BLOCK_SIZE
-    if padding:
-        pad_shape = (*x_last.shape[:-1], padding)
-        x_last = torch.cat((x_last, x_last.new_zeros(pad_shape)), dim=-1)
-
-    qdq_out = _quantize_hif4_kernel(x_last, -1)[..., :original_size]
-    if axis != x.ndim - 1:
-        qdq_out = qdq_out.movedim(-1, axis)
-    return qdq_out.to(x.dtype)
-
-def _quantize_hif4_kernel(x: torch.Tensor, qdim: int):
-    if x.shape[qdim] % _HIF4_BLOCK_SIZE != 0:
-        raise ValueError(f"HiF4 quantization dimension must be divisible by {_HIF4_BLOCK_SIZE}, got {x.shape[qdim]}")
-    x = x.unflatten(qdim, (-1, 8, 2, 4))  # head_size -> [16, 8, 2, 4] for 1024
-    man_bits = 3
-    x_unsigned = torch.abs(x)
-    sign = torch.sign(x)
-
-    # Three-level max: innermost 4 / middle 8 / outer 64 channels
-    max_lv3 = torch.max(x_unsigned, dim=qdim, keepdim=True)[0]
-    max_lv2 = torch.max(max_lv3, dim=qdim - 1, keepdim=True)[0]
-    max_lv1 = torch.max(max_lv2, dim=qdim - 2, keepdim=True)[0]
-
-    # div7 = 1/7: allows L2/L3 to each shrink by up to 2x so the largest
-    # value lands in [0, 2) after all scaling, ready for mantissa quant.
-    div7 = torch.ones_like(max_lv1) / 7.0
-    div7 = div7.to(torch.bfloat16).to(x.dtype)
-    # Keep scale arithmetic in FP32. In float16, the E6M2 rounding expression
-    # can otherwise overflow at exp2(16), even when the final scale is valid.
-    scale_factor = (max_lv1 * div7).float()  # base scale
-    # A zero block otherwise produces log2(0), followed by inf * 0 and NaN.
-    # E6M2 uses exponent bias 48 in the HiF4 checkpoint format. Float16 cannot
-    # represent 2**-48, so use its smallest normal value as a safe fallback.
-    min_scale = max(2.0**_HIF4_SCALE_MIN_EXP, torch.finfo(x.dtype).tiny)
-    scale_factor = scale_factor.clamp_min(min_scale)
-
-    # round scale_factor to bf16 mantissa (simulate HW behavior)
-    e_sf = torch.floor(torch.log2(scale_factor))
-    mant_sf = scale_factor / 2**e_sf * 2**7
-    scale_factor = torch.round(mant_sf) / 2**7 * 2**e_sf
-
-    # round scale_factor to e6m2 (8-bit: 1 sign, 6 exp, 2 mant)
-    e_sf = torch.floor(torch.log2(scale_factor))
-    scale_factor = torch.round(scale_factor * torch.exp2(2 - e_sf)) * torch.exp2(e_sf - 2)
-
-    # per-sub-block dynamic shift
-    rec_sf = (1.0 / scale_factor).to(torch.bfloat16).to(x.dtype)
-    # L2 sub-block: scale_lv2 = 2 if max_lv2 >= 4*scale_factor else 1
-    scale_lv2 = max_lv2 * rec_sf
-    scale_lv2 = torch.exp2((scale_lv2.clip(0, 4) / 4).floor())
-    # L3 sub-block: scale_lv3 = 2 if max_lv3 >= 2*scale_factor else 1
-    scale_lv3 = torch.exp2(((max_lv3 * rec_sf / scale_lv2).clip(0, 2) / 2).floor())
-
-    # mantissa quant (3-bit)
-    mant = x_unsigned / scale_lv2 / scale_lv3 * rec_sf
-    mant = torch.floor(mant * 2 ** (man_bits - 1) + 0.5) / 2 ** (man_bits - 1)
-    upper_bound = 2 - 2 ** (-man_bits + 1)
-    mant = torch.clamp_max(mant, max=upper_bound)
-
-    # dequant: sign * mant * three-level scale (S1E2M1 carries sign)
-    out = sign * mant * scale_lv2 * scale_lv3 * scale_factor
-    out = out.flatten(qdim - 3, qdim)
-
-    return out
 
 
 def _expert_linear(
@@ -116,7 +25,7 @@ def _expert_linear(
         return x.new_empty((0, weight.shape[1]))
 
     groups = mlp_input.group_list
-    decoded = dequantize_active_hif4(weight, scale, groups, mlp_input.group_list_type, x.dtype)
+    decoded = dequantize_hif4_active(weight, scale, groups, mlp_input.group_list_type).to(x.dtype)
     output = torch_npu.npu_grouped_matmul(
         x=[x],
         weight=[decoded.transpose(1, 2)],
@@ -137,6 +46,15 @@ class AscendHiF4RoutedExpertMethod(AscendMoEScheme):
     """Packed HiF4 weights with reference HiF4 rounding on an A5 device."""
 
     group_size = _HIF4_BLOCK_SIZE
+
+    @staticmethod
+    def wrap_scale_weight_loader(weight_loader):
+        # Repack each incoming shard exactly once, including on partial reload.
+        # Delegate EP ownership, TP slicing and the success flag to vLLM.
+        def load_scale(param, loaded_weight, *args, **kwargs):
+            return weight_loader(param, convert_hif4_scale_layout(loaded_weight), *args, **kwargs)
+
+        return load_scale
 
     def get_weight(self, num_experts, intermediate_size_per_partition, hidden_sizes, params_dtype):
         logger.info_once("HiF4 simulation uses packed routed-expert weights and HiF4-rounded activations")

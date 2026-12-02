@@ -321,6 +321,9 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
             set_weight_attrs(param, extra_weight_attrs)
             if any(fields in param_key for fields in per_group_param):
                 param.quant_method = FusedMoeWeightScaleSupported.GROUP.value
+                wrap_loader = getattr(self.quant_method, "wrap_scale_weight_loader", None)
+                if wrap_loader is not None:
+                    param.weight_loader = wrap_loader(param.weight_loader)
 
     def apply(
         self,
