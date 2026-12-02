@@ -21,6 +21,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
+from vllm_ascend.models.deepseek_v41.hif4_indexer import run_hif4_indexer
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
@@ -31,6 +32,7 @@ from vllm_ascend.ops.triton.quantize_indexer_query import (
     quantize_indexer_query,
 )
 from vllm_ascend.ops.triton.quantize_mxfp4_indexer import quantize_mxfp4_indexer
+from vllm_ascend.quantization.hif4 import quant_dequant_hif4
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
@@ -62,6 +64,20 @@ class DeepseekV41Indexer(nn.Module):
         super().__init__()
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        attention_config = getattr(vllm_config, "attention_config", None)
+        self.simulate_hif4 = getattr(attention_config, "indexer_kv_dtype", None) == "hif4"
+        if self.simulate_hif4:
+            if self.packed_cache_ops is None:
+                raise ValueError("DeepSeek V4.1 HiF4 Indexer simulation requires the A5 backend")
+            parallel = vllm_config.parallel_config
+            if not vllm_config.model_config.enforce_eager or (
+                parallel.pipeline_parallel_size != 1
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+            ):
+                raise ValueError("HiF4 Indexer simulation requires eager execution and PP=PCP=DCP=1")
+            # Packed QW, cache folding and the native MXFP4 QLI all consume MXFP4 bytes.
+            self.packed_cache_ops = None
         self.compress_ratio = compress_ratio
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
@@ -116,6 +132,7 @@ class DeepseekV41Indexer(nn.Module):
                     block_size=vllm_config.cache_config.block_size,
                     head_size=self.width,
                     compress_ratio=compress_ratio,
+                    simulate_hif4=self.simulate_hif4,
                 ),
             )
             self.k_cache_folded = (
@@ -124,7 +141,7 @@ class DeepseekV41Indexer(nn.Module):
                     f"{prefix}.k_cache_folded",
                     make_folded_index_cache_spec(block_size=vllm_config.cache_config.block_size),
                 )
-                if is_candidate_source and uses_a5_packed_cache()
+                if is_candidate_source and uses_a5_packed_cache() and not self.simulate_hif4
                 else None
             )
 
@@ -154,6 +171,9 @@ class DeepseekV41Indexer(nn.Module):
         DeviceOperator.apply_partial_rotary_inplace(key, cos, sin, start=self.width - self.rope_width, end=self.width)
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
+        if self.simulate_hif4:
+            scatter_cache_sk(k_cache, slots, quant_dequant_hif4(key))
+            return
         if self.packed_cache_ops is not None:
             self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
             if self.k_cache_folded is not None:
@@ -232,6 +252,8 @@ class DeepseekV41Indexer(nn.Module):
         return self._output(self.weights_proj, hidden_states).float() * self.weights_scale
 
     def quantize_query(self, query):
+        if self.simulate_hif4:
+            return quant_dequant_hif4(query), None
         if self.packed_cache_ops is not None:
             return quantize_mxfp4_indexer(query)
         return quantize_indexer_query(query)
@@ -287,6 +309,27 @@ class DeepseekV41Indexer(nn.Module):
             if is_candidate_source:
                 candidates = torch.full(candidate_shape, -1, dtype=torch.int32, device=query.device)
             return selected, candidates
+
+        if self.simulate_hif4:
+            if quantized_query is None:
+                quantized_query, _ = self.quantize_query(query)
+            return run_hif4_indexer(
+                quantized_query,
+                weights,
+                positions,
+                source_cache[0],
+                source_metadata,
+                topk=topk,
+                compress_ratio=self.compress_ratio,
+                is_candidate_source=is_candidate_source,
+                uses_candidate_filter=uses_candidate_filter,
+                candidate_topk_blocks=candidate_topk_blocks,
+                candidate_block_size=candidate_block_size,
+                candidates=candidates,
+                candidate_lengths=candidate_lengths,
+                topk_lengths=topk_lengths,
+                indices_output=indices_output,
+            )
 
         if self.packed_cache_ops is not None:
             return self.packed_cache_ops.run_a5_indexer(

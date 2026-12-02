@@ -2838,3 +2838,15 @@ For common environment, installation, and parameter issues, refer to the
 - The 950DT pooling example uses Memcache for storage and
   `MooncakeHybridConnector` for P-to-D KV transfer. Verify external pool
   hits as described in [Section 5.3.1.4](#5314-start-the-proxy-and-verify-pooling).
+
+### A5 Indexer HiF4 accuracy simulation
+
+For a local accuracy experiment with the v0.34 runtime, add
+`--attention-config '{"indexer_kv_dtype":"hif4"}' --enforce-eager` to the
+single-stage A5 command (PP, PCP and DCP all equal one). The model applies
+HiF4 rounding to Indexer Q after RoPE and to Indexer K before the cache write.
+It stores the rounded K in BF16 and scores the rounded Q/K in floating point.
+This simulates the values of A4C4 without a packed four-bit cache. Keep the
+same checkpoint and sampling parameters for the control run and omit the
+Indexer override. The checkpoint continues to determine projection and MoE
+weight precision.

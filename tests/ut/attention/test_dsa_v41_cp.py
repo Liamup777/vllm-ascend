@@ -1164,6 +1164,7 @@ class TestPCPBatchLifecycle:
         torch.nn.Module.__init__(indexer)
         indexer.owns_k, indexer.width, indexer.rope_width = True, 2, 2
         indexer.packed_cache_ops = None
+        indexer.simulate_hif4 = False
         indexer.wk, indexer.k_norm = _linear(2, 2).to(torch.bfloat16), torch.nn.Identity()
         indexer.k_cache = SimpleNamespace(kv_cache=(k_cache, scale_cache))
         attn.indexer = indexer

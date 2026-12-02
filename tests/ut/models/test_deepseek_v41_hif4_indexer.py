@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from types import SimpleNamespace
+
+import torch
+
+from vllm_ascend.models.deepseek_v41.hif4_indexer import run_hif4_indexer
+from vllm_ascend.quantization.hif4 import quant_dequant_hif4
+
+
+def test_paged_hif4_indexer_source_and_consumer():
+    # The two requests have different physical page orders. Token zero has
+    # no complete C2 key yet, while the final row belongs to batch padding.
+    meta = SimpleNamespace(
+        max_cache_seq_len=4,
+        num_actual_reqs=2,
+        block_table=torch.tensor([[2, 0], [1, 0]]),
+        query_start_loc_cpu=torch.tensor([0, 3, 4, 5]),
+        cache_seq_lens=torch.tensor([4, 2]),
+    )
+    keys = torch.zeros((3, 2, 1, 128), dtype=torch.bfloat16)
+    keys[:, :, 0, 0] = torch.tensor([[8, 6], [3, 5], [20, 12]])
+    keys = quant_dequant_hif4(keys)
+    q = torch.zeros((5, 2, 128), dtype=torch.bfloat16)
+    q[:, 0, 0] = 1
+    q[:, 1, 0] = -2
+    weights = torch.tensor([[1.0, 4.0]]).expand(5, -1)
+    positions = torch.tensor([0, 3, 7, 3, -1])
+    candidates = torch.full((5, 1, 2), -1, dtype=torch.int32)
+    candidate_lengths = torch.zeros(5, 1, dtype=torch.int32)
+    lengths = torch.zeros_like(candidate_lengths)
+    output = torch.empty(5, 2, dtype=torch.int32)
+    args = dict(
+        topk=2,
+        compress_ratio=2,
+        candidate_topk_blocks=1,
+        candidate_block_size=2,
+        candidates=candidates,
+        candidate_lengths=candidate_lengths,
+        topk_lengths=lengths,
+        indices_output=output,
+    )
+    query = quant_dequant_hif4(q)
+    run_hif4_indexer(
+        query, weights, positions, keys, meta, is_candidate_source=True, uses_candidate_filter=False, **args
+    )
+    assert output.tolist() == [[-1, -1], [0, 1], [0, 1], [0, 1], [-1, -1]]
+    assert candidates[:, 0, 0].tolist() == [-1, 0, 1, 0, -1]
+    assert candidate_lengths.flatten().tolist() == [0, 1, 1, 1, 0]
+    # A stale block ID after candidate_length must be ignored.
+    candidates[2, 0, 1] = 0
+    run_hif4_indexer(
+        query, weights, positions, keys, meta, is_candidate_source=False, uses_candidate_filter=True, **args
+    )
+    assert output.tolist() == [[-1, -1], [0, 1], [2, 3], [0, 1], [-1, -1]]
+    assert lengths.flatten().tolist() == [0, 2, 2, 2, 0]
