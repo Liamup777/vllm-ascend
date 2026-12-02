@@ -47,6 +47,8 @@ from .base import (
 from .kv_cache import AscendFAQuantAttentionMethod
 from .registry import get_scheme_class, register_scheme
 from .w4a4 import (
+    AscendW4A4HiFPDynamicFusedMoEMethod,
+    AscendW4A4HiFPDynamicLinearMethod,
     AscendW4A4FlatQuantDynamicLinearMethod,
     AscendW4A4LaosDynamicLinearMethod,
     AscendW4A4MXFP4DynamicFusedMoEMethod,
@@ -55,7 +57,6 @@ from .w4a4 import (
 )
 from .w4a8 import (
     AscendW4A8DynamicFusedMoEMethod,
-    AscendW4A8DynamicLinearMethod,
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicFusedMoEMethod,
     AscendW4A8MXFPDynamicLinearMethod,
@@ -63,8 +64,6 @@ from .w4a8 import (
 from .w8a8 import (
     AscendFp8BlockFusedMoEMethod,
     AscendFp8BlockLinearMethod,
-    AscendNativeFp8BlockFusedMoEMethod,
-    AscendNativeFp8BlockLinearMethod,
     AscendW8A8DynamicFusedMoEMethod,
     AscendW8A8DynamicLinearMethod,
     AscendW8A8FP8DynamicFusedMoEMethod,
@@ -122,7 +121,6 @@ __all__ = [
     "AscendW8A8PDMixLinearMethod",
     "AscendW8A16LinearMethod",
     "AscendW4A8DynamicFusedMoEMethod",
-    "AscendW4A8DynamicLinearMethod",
     "AscendW4A16FusedMoEMethod",
     "AscendW4A4FlatQuantDynamicLinearMethod",
     "AscendW4A4LaosDynamicLinearMethod",
@@ -134,6 +132,4 @@ __all__ = [
     "AscendW4A8MXFPDSDynamicFusedMoEMethod",
     "AscendFp8BlockLinearMethod",
     "AscendFp8BlockFusedMoEMethod",
-    "AscendNativeFp8BlockLinearMethod",
-    "AscendNativeFp8BlockFusedMoEMethod",
 ]
