@@ -172,7 +172,7 @@ class DeepseekV41Indexer(nn.Module):
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
         if self.simulate_hif4:
-            scatter_cache_sk(k_cache, slots, quant_dequant_hif4(key))
+            scatter_cache_sk(k_cache, slots, quant_dequant_hif4(key, modelslim_precision=True))
             return
         if self.packed_cache_ops is not None:
             self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
@@ -253,7 +253,7 @@ class DeepseekV41Indexer(nn.Module):
 
     def quantize_query(self, query):
         if self.simulate_hif4:
-            return quant_dequant_hif4(query), None
+            return quant_dequant_hif4(query, modelslim_precision=True), None
         if self.packed_cache_ops is not None:
             return quantize_mxfp4_indexer(query)
         return quantize_indexer_query(query)

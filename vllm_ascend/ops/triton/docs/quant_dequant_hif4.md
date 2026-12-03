@@ -9,6 +9,12 @@ kernel; other inputs use the PyTorch implementation. Each independent group of
 64 values shares hierarchical scales. The output contains the rounded values
 in BF16 for cache writes or floating-point scoring.
 
+The Indexer passes `modelslim_precision=True` to match ModelSlim's per-block
+activation quantizer. The block scale and its reciprocal have explicit BF16
+rounding. Sub-block threshold comparisons and mantissa rounding use FP32,
+including when the original activations are BF16. The default mode retains
+the intermediate rounding used by the routed experts.
+
 The kernel and its launcher come from
 [Liamup777/vllm-ascend, commit 5da8ff0b6](https://github.com/Liamup777/vllm-ascend/blob/5da8ff0b670249490ae7c97f6be24501775e0aa1/vllm_ascend/ops/triton/hif4_dequant.py#L662-L760).
 One program processes 16 groups, masking the final partial tile.

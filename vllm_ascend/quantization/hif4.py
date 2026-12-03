@@ -7,6 +7,7 @@ from vllm.triton_utils import HAS_TRITON
 
 _HIF4_BLOCK_SIZE = 64
 _HIF4_SCALE_MIN_EXP = -48
+_HIF4_E6M2_MAX_SCALE = 49152.0
 # DSV4.1 routed checkpoint scales store Ea in the low byte.
 HIF4_SCALE_LAYOUT = "device"
 
@@ -41,7 +42,7 @@ def convert_hif4_scale_layout(scale: torch.Tensor) -> torch.Tensor:
     return legacy_bytes.contiguous().view(torch.float32).reshape(scale.shape)
 
 
-def quant_dequant_hif4(x, quant_type="hifx4", axe=-1):
+def quant_dequant_hif4(x, quant_type="hifx4", axe=-1, *, modelslim_precision=False):
     """Simulate a HiF4 quantize-dequantize round trip along ``axe``."""
     del quant_type
     if x.ndim == 0:
@@ -69,22 +70,24 @@ def quant_dequant_hif4(x, quant_type="hifx4", axe=-1):
     ):
         from vllm_ascend.ops.triton.hif4_dequant import quant_dequant_hif4_triton
 
-        return quant_dequant_hif4_triton(x)
+        return quant_dequant_hif4_triton(x, modelslim_precision=modelslim_precision)
     x_last = x.movedim(axis, -1) if axis != x.ndim - 1 else x
     padding = (-original_size) % _HIF4_BLOCK_SIZE
     if padding:
         pad_shape = (*x_last.shape[:-1], padding)
         x_last = torch.cat((x_last, x_last.new_zeros(pad_shape)), dim=-1)
 
-    qdq_out = _quantize_hif4_kernel(x_last, -1)[..., :original_size]
+    qdq_out = _quantize_hif4_kernel(x_last, -1, modelslim_precision=modelslim_precision)[..., :original_size]
     if axis != x.ndim - 1:
         qdq_out = qdq_out.movedim(-1, axis)
     return qdq_out.to(x.dtype)
 
 
-def _quantize_hif4_kernel(x, qdim):
+def _quantize_hif4_kernel(x, qdim, *, modelslim_precision=False):
     if x.shape[qdim] % _HIF4_BLOCK_SIZE != 0:
         raise ValueError(f"HiF4 quantization dimension must be divisible by {_HIF4_BLOCK_SIZE}, got {x.shape[qdim]}")
+    if modelslim_precision:
+        x = x.float()
     x = x.unflatten(qdim, (-1, 8, 2, 4))
     man_bits = 3
     x_unsigned = torch.abs(x)
@@ -97,6 +100,8 @@ def _quantize_hif4_kernel(x, qdim):
     div7 = torch.ones_like(max_lv1) / 7.0
     div7 = div7.to(torch.bfloat16).to(x.dtype)
     scale_factor = (max_lv1 * div7).float()
+    if modelslim_precision:
+        scale_factor = scale_factor.to(torch.bfloat16).float().clamp_max(_HIF4_E6M2_MAX_SCALE)
     min_scale = max(2.0**_HIF4_SCALE_MIN_EXP, torch.finfo(x.dtype).tiny)
     scale_factor = scale_factor.clamp_min(min_scale)
 

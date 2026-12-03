@@ -305,6 +305,7 @@ def _hif4_qdq_kernel(
     out_ptr,
     n_groups,
     BLOCK_G: tl.constexpr,
+    MODELSLIM_PRECISION: tl.constexpr,
 ):
     """One program handles ``BLOCK_G`` independent 64-value groups.
 
@@ -334,6 +335,8 @@ def _hif4_qdq_kernel(
     sf = _bf16(m1 * div7)  # bf16 product, as in the reference
     sf = tl.maximum(sf, 3.552713678800501e-15)  # 2**-48
 
+    if MODELSLIM_PRECISION:
+        sf = tl.minimum(sf, 49152.0)  # Largest E6M2 scale in the ModelSlim reference.
     e_sf = tl.floor(tl.log2(sf))
     mant_sf = sf / tl.exp2(e_sf) * 128.0
     sf = _round_half_even(mant_sf) / 128.0 * tl.exp2(e_sf)
@@ -343,17 +346,25 @@ def _hif4_qdq_kernel(
 
     rec_sf = _bf16(1.0 / sf)
 
-    lv2 = _bf16(m2 * rec_sf[:, None])
+    lv2 = m2 * rec_sf[:, None]
+    if not MODELSLIM_PRECISION:
+        lv2 = _bf16(lv2)
     lv2 = tl.where(tl.minimum(tl.maximum(lv2, 0.0), 4.0) >= 4.0, 2.0, 1.0)
-    lv3 = _bf16(_bf16(m3 * rec_sf[:, None, None]) / lv2[:, :, None])
+    if MODELSLIM_PRECISION:
+        lv3 = m3 * rec_sf[:, None, None] / lv2[:, :, None]
+    else:
+        lv3 = _bf16(_bf16(m3 * rec_sf[:, None, None]) / lv2[:, :, None])
     lv3 = tl.where(tl.minimum(tl.maximum(lv3, 0.0), 2.0) >= 2.0, 2.0, 1.0)
 
     lv2_b = lv2[:, :, None, None]
     lv3_b = lv3[:, :, :, None]
-    val = _bf16(xa / lv2_b)
-    val = _bf16(val / lv3_b)
-    val = _bf16(val * rec_sf[:, None, None, None])
-    val = _bf16(val * 4.0 + 0.5)
+    if MODELSLIM_PRECISION:
+        val = xa / lv2_b / lv3_b * rec_sf[:, None, None, None] * 4.0 + 0.5
+    else:
+        val = _bf16(xa / lv2_b)
+        val = _bf16(val / lv3_b)
+        val = _bf16(val * rec_sf[:, None, None, None])
+        val = _bf16(val * 4.0 + 0.5)
     val = tl.floor(val) * 0.25
     val = _bf16(val)
     val = tl.minimum(val, 1.75)  # 2 - 2**(1 - man_bits), man_bits=3
@@ -366,7 +377,7 @@ def _hif4_qdq_kernel(
     tl.store(out_ptr + gid[:, None] * 64 + cols[None, :], flat.to(tl.bfloat16), mask=gmask[:, None])
 
 
-def quant_dequant_hif4_triton(x: torch.Tensor, block_g: int = 16) -> torch.Tensor:
+def quant_dequant_hif4_triton(x: torch.Tensor, block_g: int = 16, *, modelslim_precision: bool = False) -> torch.Tensor:
     """Serving-time replacement for ``quant_dequant_hif4`` on contiguous NPU input."""
     shape = x.shape
     last = shape[-1]
@@ -380,6 +391,7 @@ def quant_dequant_hif4_triton(x: torch.Tensor, block_g: int = 16) -> torch.Tenso
         out,
         n_groups,
         BLOCK_G=block_g,
+        MODELSLIM_PRECISION=modelslim_precision,
         enable_fp_fusion=False,
     )
     return out.view(shape)
