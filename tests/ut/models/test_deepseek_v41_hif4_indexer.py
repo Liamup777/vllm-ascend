@@ -1,11 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 
+from vllm_ascend.models.deepseek_v41 import indexer
 from vllm_ascend.models.deepseek_v41.hif4_indexer import run_hif4_indexer
 from vllm_ascend.quantization.hif4 import quant_dequant_hif4
+
+
+def test_hif4_key_writer_widens_both_slot_coordinates(monkeypatch):
+    # Real A5 cache planes can span more than 2**31 BF16 elements. A small
+    # tensor suffices to check the coordinate ABI at the operator boundary.
+    scatter = Mock()
+    monkeypatch.setattr(indexer, "scatter_cache_sk", scatter)
+    monkeypatch.setattr(indexer.DeviceOperator, "apply_partial_rotary_inplace", Mock())
+    cache = torch.empty(2, 4, 1, 128, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        simulate_hif4=True,
+        owns_k=True,
+        wk=torch.nn.Identity(),
+        k_norm=torch.nn.Identity(),
+        width=128,
+        rope_width=64,
+        k_cache=SimpleNamespace(kv_cache=(cache, None)),
+    )
+    slots = torch.tensor([[1, 0], [-1, -1], [1, 3]], dtype=torch.int32)
+    keys = torch.arange(3 * 128, dtype=torch.bfloat16).reshape(3, 128)
+    indexer.DeepseekV41Indexer.update_keys(layer, keys, slots, None, None)
+    scatter.assert_called_once()
+    target, coordinates, updates = scatter.call_args.args
+    assert target is cache
+    torch.testing.assert_close(coordinates, slots.long())
+    torch.testing.assert_close(updates, quant_dequant_hif4(keys, modelslim_precision=True))
 
 
 def test_paged_hif4_indexer_source_and_consumer():

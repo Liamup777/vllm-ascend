@@ -172,7 +172,8 @@ class DeepseekV41Indexer(nn.Module):
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
         if self.simulate_hif4:
-            scatter_cache_sk(k_cache, slots, quant_dequant_hif4(key, modelslim_precision=True))
+            # The A5 scatter needs int64 coordinates for the large, strided BF16 cache plane.
+            scatter_cache_sk(k_cache, slots.long(), quant_dequant_hif4(key, modelslim_precision=True))
             return
         if self.packed_cache_ops is not None:
             self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
