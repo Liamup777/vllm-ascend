@@ -9,6 +9,31 @@ MAX_QUERY_CHUNK = 16
 MAX_SCORE_ELEMENTS = 8 * 1024 * 1024
 
 
+def _indexer_scores(query, keys, weights):
+    # Native QLI hands FP32 dot products to the vector unit in BF16.
+    dots = (query.float() @ keys).to(torch.bfloat16).relu()
+    weights = weights.to(torch.bfloat16).float()
+    scores = dots.new_zeros((dots.shape[0], dots.shape[-1]), dtype=torch.float32)
+    for head in range(dots.shape[1]):
+        # One fused multiply-add per head, with a BF16 accumulator writeback.
+        scores = torch.addcmul(scores, dots[:, head].float(), weights[:, head, None]).to(torch.bfloat16).float()
+    return scores
+
+
+def _select_positions(scores, positions, count):
+    """Return selected IDs in position order, preferring smaller IDs on a tie."""
+    width = scores.shape[-1]
+    valid = scores > -torch.inf
+    if 0 < count < width:
+        cutoff = scores.topk(count, sorted=False).values.amin(dim=-1, keepdim=True)
+        above = scores > cutoff
+        tied = scores == cutoff
+        slots = count - above.sum(dim=-1, keepdim=True)
+        valid &= above | (tied & (tied.cumsum(dim=-1, dtype=torch.int32) <= slots))
+    ids = torch.where(valid, positions, width).topk(count, largest=False).values
+    return ids.masked_fill(ids == width, -1)
+
+
 def run_hif4_indexer(
     query,
     weights,
@@ -60,7 +85,7 @@ def run_hif4_indexer(
         for first in range(start, end, chunk):
             last = min(first + chunk, end)
             rows = slice(first, last)
-            scores = ((query[rows].float() @ keys).relu() * weights[rows].unsqueeze(-1)).sum(dim=1)
+            scores = _indexer_scores(query[rows], keys, weights[rows])
             visible = ((positions[rows] + 1) // compress_ratio).clamp_max(metadata.cache_seq_lens[req])
             scores.masked_fill_(key_indices >= visible.unsqueeze(-1), -torch.inf)
             if is_candidate_source:
@@ -70,12 +95,11 @@ def run_hif4_indexer(
                 newest = (visible.unsqueeze(-1) - 1) // candidate_block_size
                 block_scores.masked_fill_(block_ids == newest, torch.inf)
                 count = min(candidate_topk_blocks, block_scores.shape[-1])
-                values, indices = block_scores.topk(count, dim=-1)
-                valid = values > -torch.inf
-                candidates[rows, 0, :count] = torch.where(valid, indices, -1).to(candidates.dtype)
+                indices = _select_positions(block_scores, block_ids, count)
+                candidates[rows, 0, :count] = indices.to(candidates.dtype)
                 if candidate_lengths is not None:
                     candidate_lengths[rows] = (
-                        valid.sum(-1).to(candidate_lengths.dtype).reshape_as(candidate_lengths[rows])
+                        (indices >= 0).sum(-1).to(candidate_lengths.dtype).reshape_as(candidate_lengths[rows])
                     )
             elif uses_candidate_filter:
                 count = (width + candidate_block_size - 1) // candidate_block_size
@@ -90,10 +114,8 @@ def run_hif4_indexer(
                 scores.masked_fill_(~kept[:, key_indices // candidate_block_size], -torch.inf)
 
             count = min(topk, width)
-            values, indices = scores.topk(count, dim=-1, sorted=False)
-            valid = values > -torch.inf
-            ordered = torch.where(valid, indices, width).sort(dim=-1).values
-            output[rows, :count] = ordered.masked_fill(ordered == width, -1).to(output.dtype)
+            indices = _select_positions(scores, key_indices, count)
+            output[rows, :count] = indices.to(output.dtype)
             if topk_lengths is not None:
-                topk_lengths[rows] = valid.sum(-1).to(topk_lengths.dtype).reshape_as(topk_lengths[rows])
+                topk_lengths[rows] = (indices >= 0).sum(-1).to(topk_lengths.dtype).reshape_as(topk_lengths[rows])
     return output, candidates

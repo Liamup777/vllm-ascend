@@ -54,3 +54,36 @@ def test_paged_hif4_indexer_source_and_consumer():
     )
     assert output.tolist() == [[-1, -1], [0, 1], [2, 3], [0, 1], [-1, -1]]
     assert lengths.flatten().tolist() == [0, 2, 2, 2, 0]
+
+
+def test_indexer_rounds_each_head_and_keeps_earlier_tied_positions():
+    # Position 2 gains half a BF16 ULP in each of the final two heads.
+    # With native writeback both additions round back to 1, tying position 0.
+    query = torch.eye(3, dtype=torch.bfloat16).unsqueeze(0)
+    keys = torch.tensor([[1, 0, 0], [2, 0, 0], [1, 1, 1], [8, 0, 0]], dtype=torch.bfloat16)
+    weights = torch.tensor([[1.0, 1 / 256, 1 / 256]])
+    metadata = SimpleNamespace(
+        max_cache_seq_len=4,
+        num_actual_reqs=1,
+        block_table=torch.tensor([[0]]),
+        query_start_loc_cpu=torch.tensor([0, 1]),
+        cache_seq_lens=torch.tensor([4]),
+    )
+    output, _ = run_hif4_indexer(
+        query,
+        weights,
+        torch.tensor([2]),
+        keys.view(1, 4, 1, 3),
+        metadata,
+        topk=2,
+        compress_ratio=1,
+        is_candidate_source=False,
+        uses_candidate_filter=False,
+        candidate_topk_blocks=0,
+        candidate_block_size=1,
+        candidates=None,
+        candidate_lengths=None,
+        topk_lengths=None,
+        indices_output=None,
+    )
+    assert output.tolist() == [[0, 1]]
