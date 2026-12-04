@@ -8,6 +8,8 @@ from typing import cast
 import torch
 import torch_npu
 from torch import nn
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
@@ -70,12 +72,17 @@ class DeepseekV41Indexer(nn.Module):
             if self.packed_cache_ops is None:
                 raise ValueError("DeepSeek V4.1 HiF4 Indexer simulation requires the A5 backend")
             parallel = vllm_config.parallel_config
-            if not vllm_config.model_config.enforce_eager or (
+            if not vllm_config.model_config.enforce_eager and (
+                vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+                or vllm_config.speculative_config is not None
+            ):
+                raise ValueError("HiF4 Indexer graphs require FULL_DECODE_ONLY and one token per request")
+            if (
                 parallel.pipeline_parallel_size != 1
                 or parallel.prefill_context_parallel_size != 1
                 or parallel.decode_context_parallel_size != 1
             ):
-                raise ValueError("HiF4 Indexer simulation requires eager execution and PP=PCP=DCP=1")
+                raise ValueError("HiF4 Indexer simulation requires PP=PCP=DCP=1")
             # Packed QW, cache folding and the native MXFP4 QLI all consume MXFP4 bytes.
             self.packed_cache_ops = None
         self.compress_ratio = compress_ratio
@@ -295,7 +302,12 @@ class DeepseekV41Indexer(nn.Module):
             if is_candidate_source:
                 candidates = torch.full(candidate_shape, -1, dtype=torch.int32, device=query.device)
             return selected, candidates
-        if source_metadata.max_cache_seq_len == 0:
+        decode_graph = (
+            self.simulate_hif4
+            and is_forward_context_available()
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+        )
+        if not decode_graph and source_metadata.max_cache_seq_len == 0:
             if indices_output is not None:
                 indices_output.fill_(-1)
             if topk_lengths is not None:
@@ -320,6 +332,7 @@ class DeepseekV41Indexer(nn.Module):
                 positions,
                 source_cache[0],
                 source_metadata,
+                decode_graph=decode_graph,
                 topk=topk,
                 compress_ratio=self.compress_ratio,
                 is_candidate_source=is_candidate_source,

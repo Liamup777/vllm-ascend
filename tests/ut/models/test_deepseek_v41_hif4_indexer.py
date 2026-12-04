@@ -115,3 +115,38 @@ def test_indexer_rounds_each_head_and_keeps_earlier_tied_positions():
         indices_output=None,
     )
     assert output.tolist() == [[0, 1]]
+
+
+def test_decode_graph_uses_live_lengths_and_masks_unused_pages():
+    meta = SimpleNamespace(
+        block_table=torch.tensor([[1, 0], [0, 99]]),
+        cache_seq_lens=torch.tensor([2, 0]),
+        max_cache_seq_len=1,  # The capture-time host maximum can be stale.
+    )
+    cache = torch.arange(8, dtype=torch.bfloat16).view(2, 2, 1, 2)
+    query = torch.ones(2, 1, 2, dtype=torch.bfloat16)
+    weights = torch.ones(2, 1)
+    for lengths, pages in [([2, 0], [[1, 99], [99, 99]]), ([4, 1], [[0, 1], [1, 99]])]:
+        meta.cache_seq_lens.copy_(torch.tensor(lengths))
+        meta.block_table.copy_(torch.tensor(pages))
+        positions = meta.cache_seq_lens * 2 - 1
+        selected, _ = run_hif4_indexer(
+            query,
+            weights,
+            positions,
+            cache,
+            meta,
+            topk=2,
+            compress_ratio=2,
+            is_candidate_source=False,
+            uses_candidate_filter=False,
+            candidate_topk_blocks=1,
+            candidate_block_size=2,
+            candidates=None,
+            candidate_lengths=None,
+            topk_lengths=None,
+            indices_output=None,
+            decode_graph=True,
+        )
+        expected = [[0, 1], [-1, -1]] if lengths[1] == 0 else [[2, 3], [0, -1]]
+        assert selected.tolist() == expected

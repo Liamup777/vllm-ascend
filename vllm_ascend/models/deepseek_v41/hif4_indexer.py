@@ -51,17 +51,26 @@ def run_hif4_indexer(
     candidate_lengths,
     topk_lengths,
     indices_output,
+    decode_graph=False,
 ):
     """Score HiF4-rounded Q against paged HiF4-rounded K in a BF16 cache."""
-    width = metadata.max_cache_seq_len
     block_rows = key_cache.shape[1]
+    if decode_graph:
+        # FULL_DECODE_ONLY without speculation has one query per request. Capture
+        # the table capacity: visible lengths and physical pages change on replay.
+        if query.shape[0] != metadata.block_table.shape[0]:
+            raise ValueError("HiF4 decode graph expects one query row per page-table row")
+        width = metadata.block_table.shape[1] * block_rows
+        starts = range(query.shape[0] + 1)
+    else:
+        width = metadata.max_cache_seq_len
+        starts = metadata.query_start_loc_cpu
+        if starts is None:
+            starts = metadata.query_start_loc.cpu()
+        starts = starts[: metadata.num_actual_reqs + 1].tolist()
     key_indices = torch.arange(width, device=query.device)
     page_indices = key_indices // block_rows
     page_rows = key_indices % block_rows
-    starts = metadata.query_start_loc_cpu
-    if starts is None:
-        starts = metadata.query_start_loc.cpu()
-    starts = starts[: metadata.num_actual_reqs + 1].tolist()
     chunk = min(MAX_QUERY_CHUNK, max(1, MAX_SCORE_ELEMENTS // (query.shape[1] * width)))
     output = (
         torch.full((query.shape[0], topk), -1, dtype=torch.int32, device=query.device)
@@ -81,6 +90,9 @@ def run_hif4_indexer(
         if end <= start:
             continue
         pages = metadata.block_table[req, page_indices].clamp_min(0)
+        if decode_graph:
+            # Unused page table entries can be stale, even for a live request.
+            pages = torch.where(key_indices < metadata.cache_seq_lens[req], pages, 0)
         keys = key_cache[pages, page_rows, 0].float().T.contiguous()
         for first in range(start, end, chunk):
             last = min(first + chunk, end)
