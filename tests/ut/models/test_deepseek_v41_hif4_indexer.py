@@ -150,3 +150,37 @@ def test_decode_graph_uses_live_lengths_and_masks_unused_pages():
         )
         expected = [[0, 1], [-1, -1]] if lengths[1] == 0 else [[2, 3], [0, -1]]
         assert selected.tolist() == expected
+
+
+def test_select_projected_during_v2_full_capture(monkeypatch):
+    # V2 uses the same runtime mode for eager and full-graph recording.
+    monkeypatch.setattr(indexer, "is_forward_context_available", lambda: True)
+    context = SimpleNamespace(cudagraph_runtime_mode=indexer.CUDAGraphMode.NONE)
+    monkeypatch.setattr(indexer, "get_forward_context", lambda: context)
+    layer = SimpleNamespace(simulate_hif4=True, index_topk=4, compress_ratio=2)
+    query = torch.ones(1, 1, 2, dtype=torch.bfloat16)
+    cache = torch.ones(1, 4, 1, 2, dtype=torch.bfloat16)
+    meta = SimpleNamespace(
+        block_table=torch.tensor([[0]]),
+        cache_seq_lens=torch.tensor([4]),
+        max_cache_seq_len=1,
+        num_actual_reqs=1,
+        query_start_loc_cpu=torch.tensor([0, 1]),
+    )
+    for capturing, expected in [(False, [0, -1, -1, -1]), (True, [0, 1, 2, 3])]:
+        monkeypatch.setattr(torch.npu, "is_current_stream_capturing", Mock(return_value=capturing))
+        indices, _ = indexer.DeepseekV41Indexer.select_projected(
+            layer,
+            query,
+            torch.ones(1, 1),
+            torch.tensor([7]),
+            (cache, None),
+            meta,
+            is_candidate_source=False,
+            uses_candidate_filter=False,
+            candidate_topk_blocks=1,
+            candidate_block_size=2,
+            candidates=None,
+            quantized_query=query,
+        )
+        assert indices.tolist() == [expected]

@@ -305,7 +305,12 @@ class DeepseekV41Indexer(nn.Module):
         decode_graph = (
             self.simulate_hif4
             and is_forward_context_available()
-            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+            # The V2 runner calls forward(NONE) inside the full-graph capture.
+            # Recording the eager path would freeze the dummy batch's KV length.
+            and (
+                get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+                or torch.npu.is_current_stream_capturing()
+            )
         )
         if not decode_graph and source_metadata.max_cache_seq_len == 0:
             if indices_output is not None:
