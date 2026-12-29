@@ -53,6 +53,35 @@ def test_skips_without_triton():
 
 
 @patch.object(kw, "HAS_TRITON", True)
+@pytest.mark.parametrize(
+    ("device", "enabled", "expected"),
+    [(AscendDeviceType.A5, True, True), (AscendDeviceType.A5, False, False), (AscendDeviceType.A3, True, False)],
+)
+def test_eplb_workspace_copy_warmup(device, enabled, expected):
+    from vllm_ascend.ops.triton.eplb_copy import _COPY
+
+    worker, registry = _make_worker()
+    worker.vllm_config.parallel_config.enable_eplb = enabled
+    with (
+        patch(
+            "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+            return_value=get_hardware_profile(device),
+        ),
+        patch.object(registry, "warmup"),
+    ):
+        kw.kernel_warmup(worker)
+    assert (_COPY in registry._registrations) is expected
+    if expected:
+        assert registry._registrations[_COPY] == [((), {})]
+        kernel = MagicMock(arg_names=["ptrs", "TILE_BYTES"])
+        with patch.object(_COPY, "kernel", kernel):
+            _COPY.warmup()
+        kernel.warmup.assert_called_once()
+        assert kernel.warmup.call_args.kwargs["grid"] == (1,)
+        assert kernel.warmup.call_args.kwargs["TILE_BYTES"] == 128 * 1024
+
+
+@patch.object(kw, "HAS_TRITON", True)
 def test_skips_when_jit_warmup_disabled():
     worker, registry = _make_worker(enable_jit_warmup=False)
     registry.warmup = MagicMock()

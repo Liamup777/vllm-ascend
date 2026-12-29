@@ -936,6 +936,58 @@ def test_async_workspace_moves_a_layer_out_of_the_buffer_of_its_layout(monkeypat
     assert move_from_buffer.call_args.kwargs["expert_weights_buffers"] is communicator.expert_buffer_for_layer(1)
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_workspace_registration_is_scoped_to_the_committing_layer(monkeypatch, fail):
+    from vllm_ascend.distributed.eplb.workspace_copy import RegisteredWorkspaceCopy
+
+    plans = [MagicMock() for _ in range(3)]
+    register = MagicMock(side_effect=plans)
+    monkeypatch.setattr(RegisteredWorkspaceCopy, "try_create", register)
+    communicator, layers, shared = _mixed_layout_communicator()
+    for index, call in enumerate(register.call_args_list):
+        assert call.args[0] is layers[index]
+        assert call.args[1] is communicator.expert_buffer_for_layer(index)
+    assert register.call_count == len(layers)
+    # These two layers share their source. Their write destinations differ.
+    assert communicator.expert_buffer_for_layer(2) is shared
+    pending = patch_eplb._AscendAsyncLayerResult(
+        layer_idx=2,
+        new_physical_to_logical_map=torch.tensor([1, 0]),
+        new_logical_to_physical_map=torch.tensor([[1], [0]]),
+        new_logical_replica_count=torch.tensor([1, 1]),
+        transfer_metadata=object(),
+        consumed_event=MagicMock(),
+        is_last_result=True,
+    )
+    state = SimpleNamespace(
+        communicator=communicator, model=SimpleNamespace(expert_weights=layers), pending_result=pending
+    )
+    previous = MagicMock()
+    token = patch_eplb._ACTIVE_WORKSPACE_COPY.set(previous)
+
+    def move(**kwargs):
+        assert patch_eplb._ACTIVE_WORKSPACE_COPY.get() is plans[2].try_copy
+        if fail:
+            raise RuntimeError("failed copy")
+
+    commit = MagicMock()
+    monkeypatch.setattr(patch_eplb._eplb_state, "move_from_buffer", move)
+    monkeypatch.setattr(patch_eplb, "_commit_ascend_maps_for_layer", commit)
+    try:
+        if fail:
+            with pytest.raises(RuntimeError, match="failed copy"):
+                patch_eplb._move_changed_layer_to_workspace(state, 0)
+            commit.assert_not_called()
+            pending.consumed_event.record.assert_not_called()
+        else:
+            patch_eplb._move_changed_layer_to_workspace(state, 0)
+            commit.assert_called_once()
+            pending.consumed_event.record.assert_called_once()
+        assert patch_eplb._ACTIVE_WORKSPACE_COPY.get() is previous
+    finally:
+        patch_eplb._ACTIVE_WORKSPACE_COPY.reset(token)
+
+
 def test_async_workspace_copies_a_packed_layer_out_of_its_own_buffer():
     """The experts of a packed layer end up equal to the buffer that has their layout."""
     communicator, layers, shared = _mixed_layout_communicator()
@@ -1092,6 +1144,7 @@ def test_hixl_workspace_logs_background_transfer_span(monkeypatch):
     ]
     expert_buffer = [object()]
     communicator._expert_buffers_by_layer = [expert_buffer]
+    communicator._workspace_copies = [None]
     consumed_event = MagicMock()
     model_state = SimpleNamespace(
         pending_result=patch_eplb._AscendAsyncLayerResult(
@@ -1337,3 +1390,29 @@ def test_copy_rows_patch_falls_back_when_batch_copy_declines(monkeypatch):
 
     # NZ storage, transposed rows or a missing extension all land here.
     assert fallback_calls == [[0]]
+
+
+@pytest.mark.parametrize("registered, accepted", [(False, False), (True, False), (True, True)])
+def test_registered_commit_never_retries_the_one_shot_batch(monkeypatch, registered, accepted):
+    from vllm.distributed.eplb import rebalance_execute
+
+    fallback = []
+
+    def original(*args):
+        fallback.append(args)
+
+    one_shot = MagicMock()
+    monkeypatch.setattr(rebalance_execute, "copy_rows", original)
+    monkeypatch.setattr(patch_eplb, "copy_rows_swap_blocks", one_shot)
+    patch_eplb._patch_copy_rows()
+    select = MagicMock(return_value=accepted)
+    args = ([_fake_view("npu")], [1, 2], [_fake_view("npu")], [0, 0])
+    token = patch_eplb._ACTIVE_WORKSPACE_COPY.set(select if registered else None)
+    try:
+        rebalance_execute.copy_rows(*args)
+    finally:
+        patch_eplb._ACTIVE_WORKSPACE_COPY.reset(token)
+    one_shot.assert_not_called()
+    if registered:
+        select.assert_called_once_with(*args)
+    assert len(fallback) == int(not accepted)

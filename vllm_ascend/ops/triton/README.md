@@ -67,6 +67,7 @@ These kernels are used on runner-neutral paths and keep their current paths.
 | --- | --- |
 | [batch_memcpy.py](batch_memcpy.py) | Mamba copying and the KDA fallback copy plan installed by the model runner. |
 | [decoder_replay.py](decoder_replay.py) | Replay gathering in the V2 model state. |
+| [eplb_copy.py](eplb_copy.py) | [Tiled copies](docs/eplb_copy.md) from the EPLB receive buffer to live expert weights. |
 | [kda_state_copy_kernel.py](kda_state_copy_kernel.py) | KDA state-copy plans initialized by the model runner. |
 
 ## Runner-independent modules

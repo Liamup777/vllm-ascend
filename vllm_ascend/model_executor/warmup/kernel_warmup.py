@@ -218,6 +218,13 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         with registry.activate():
             register_paged_mqa_rows_warmup(worker.model_runner)
+            if worker.vllm_config.parallel_config.enable_eplb:
+                from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
+                if get_current_hardware_profile().supports(HardwareCapability.EPLB_TILED_COPY):
+                    from vllm_ascend.ops.triton.eplb_copy import register_eplb_copy_warmup
+
+                    register_eplb_copy_warmup()
 
             for layer in worker.vllm_config.compilation_config.static_forward_context.values():
                 indexer = getattr(getattr(layer, "impl", None), "indexer", None)

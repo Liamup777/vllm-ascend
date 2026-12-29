@@ -47,7 +47,7 @@ def make_mock_vllm_config(
             max_num_seqs=max_num_seqs,
             max_num_batched_tokens=max_num_batched_tokens,
         ),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=pipeline_parallel_size),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pipeline_parallel_size, enable_eplb=False),
         speculative_config=speculative_config,
         kernel_config=SimpleNamespace(enable_jit_warmup=enable_jit_warmup),
         compilation_config=SimpleNamespace(static_forward_context={}),

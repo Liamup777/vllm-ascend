@@ -227,13 +227,19 @@
 #       Ascend lookup after an async layer commit. Router behavior and load
 #       scope are owned by downstream instances rather than patched upstream
 #       classes; upstream torch.distributed communication runs over HCCL.
-#       On NPU, `copy_rows` hands every row pair to a single
-#       `torch.ops._C_ascend.swap_blocks_batch` call. A row qualifies when it
+#       On NPU, `copy_rows` batches row pairs for ordered DMA or a tiled
+#       vector kernel on registered workspaces. A row qualifies when it
 #       is a self-contained memory block, which holds for ND and for
 #       FRACTAL_NZ storage: the NZ fractal reorders elements inside a row, not
 #       across the outermost dimension. Strided views (transposed weights),
-#       rows separated by a gap, and parameterized NZ casts fall back to the
-#       upstream loop unchanged.
+#       rows separated by a gap, and unsupported NZ casts fall back to the
+#       upstream loop unchanged. Registration accepts packed FP4 expert
+#       lists only if both sides have the same cast recipe, storage format
+#       and no padding. Gloo and HIXL register the layer's weight
+#       and buffer addresses together. For a foreground commit, select the
+#       current source and destination rows from those CPU tables. The
+#       binding is scoped to move_from_buffer so upstream keeps control of
+#       row selection, including duplicate experts.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/49700
 #       The batch D2D copy is Ascend-only: upstream's Triton kernel needs one

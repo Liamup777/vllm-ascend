@@ -3,7 +3,7 @@
 
 """Narrow vLLM EPLB construction, execution, and commit adapters for Ascend."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -54,6 +54,9 @@ _ASCEND_EPLB_POLICIES = ("default", "stair")
 # when static EPLB maps logical expert IDs directly to local slots.
 _STATIC_EXPERT_MAPPING_EP_SIZE = -1
 _STATIC_FILTER_IDS: ContextVar[set[int] | None] = ContextVar("vllm_ascend_static_eplb_filter_ids", default=None)
+# Upstream move_from_buffer computes both row lists and calls copy_rows
+# without passing the model or layer. Bind only the current foreground call.
+_ACTIVE_WORKSPACE_COPY: ContextVar[Callable[..., bool] | None] = ContextVar("vllm_ascend_eplb_workspace_copy")
 
 
 @dataclass
@@ -774,13 +777,23 @@ def _move_changed_layer_to_workspace(model_state, ep_rank: int) -> None:
         assert result.new_physical_to_logical_map is not None
         assert result.new_logical_to_physical_map is not None
         assert result.new_logical_replica_count is not None
-        _eplb_state.move_from_buffer(
-            expert_weights=model_state.model.expert_weights[result.layer_idx],
-            expert_weights_buffers=_receive_buffer_for_layer(model_state, result.layer_idx),
-            transfer_metadata=result.transfer_metadata,
-            new_indices=result.new_physical_to_logical_map.numpy(),
-            ep_rank=ep_rank,
-        )
+        buffer = _receive_buffer_for_layer(model_state, result.layer_idx)
+        communicator = model_state.communicator
+        token = None
+        if isinstance(communicator, (AscendGlooEplbCommunicator, AscendHixlEplbCommunicator)):
+            plan = communicator.workspace_copy_for_layer(result.layer_idx)
+            token = _ACTIVE_WORKSPACE_COPY.set(plan.try_copy if plan is not None else None)
+        try:
+            _eplb_state.move_from_buffer(
+                expert_weights=model_state.model.expert_weights[result.layer_idx],
+                expert_weights_buffers=buffer,
+                transfer_metadata=result.transfer_metadata,
+                new_indices=result.new_physical_to_logical_map.numpy(),
+                ep_rank=ep_rank,
+            )
+        finally:
+            if token is not None:
+                _ACTIVE_WORKSPACE_COPY.reset(token)
         _commit_ascend_maps_for_layer(
             model_state,
             result.new_physical_to_logical_map,
@@ -1020,8 +1033,11 @@ def _patch_copy_rows() -> None:
 
     @wraps(original)
     def _copy_rows(dst, dst_rows, src, src_rows):
-        if dst and dst[0][0].device.type == "npu":
-            if copy_rows_swap_blocks(dst, dst_rows, src, src_rows):
+        # Outside a registered commit (warmup, other communicators) retain
+        # the one-shot path. A declined registration goes directly to copy_.
+        copy = _ACTIVE_WORKSPACE_COPY.get(copy_rows_swap_blocks)
+        if copy is not None and dst and dst[0][0].device.type == "npu":
+            if copy(dst, dst_rows, src, src_rows):
                 return
         return original(dst, dst_rows, src, src_rows)
 

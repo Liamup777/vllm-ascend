@@ -26,6 +26,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.distributed.eplb.workspace_copy import RegisteredWorkspaceCopy
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
@@ -254,6 +255,7 @@ class _LayoutReceiveBuffers:
     """Receive buffers selected by the expert layout of the layer being moved."""
 
     _expert_buffers_by_layer: list[Sequence[Any]]
+    _workspace_copies: list[RegisteredWorkspaceCopy | None]
 
     def _init_receive_buffers(
         self,
@@ -261,7 +263,17 @@ class _LayoutReceiveBuffers:
         all_expert_weights: Sequence[Sequence[Any]],
     ) -> list[Sequence[Any]]:
         self._expert_buffers_by_layer, group_buffers = _group_receive_buffers(expert_buffer, all_expert_weights)
+        # Layers can share the same buffer, but never the destination address
+        # table. Registration has the same lifetime as this set of bindings.
+        self._workspace_copies = [
+            RegisteredWorkspaceCopy.try_create(weights, buffer)
+            for weights, buffer in zip(all_expert_weights, self._expert_buffers_by_layer, strict=True)
+        ]
         return group_buffers
+
+    def workspace_copy_for_layer(self, layer_idx: int) -> RegisteredWorkspaceCopy | None:
+        """Return the registered D2D path, or use format-aware copies for this layer."""
+        return self._workspace_copies[layer_idx]
 
     def expert_buffer_for_layer(self, layer_idx: int) -> Sequence[Any]:
         """Return the receive buffer matching the expert layout of ``layer_idx``."""
