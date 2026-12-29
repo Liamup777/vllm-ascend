@@ -1,0 +1,7 @@
+pr: 2
+entries:
+  - category: performance
+    text: >-
+      Asynchronous EPLB now batches packed MXFP4 expert weights and scales on A5.
+      With Qwen3.5-397B-A17B W4A8 at TP8 and 64K input, mean NPU writeback time
+      per layer fell from 444 to 292 microseconds per device.
