@@ -1,4 +1,4 @@
-# EPLB mapping and expert-load kernels
+# EPLB mapping, expert-load and workspace copy kernels
 
 ## Description
 
@@ -34,6 +34,10 @@ All public entry-point parameters below are required. `T` is the token count, `K
 | `group_list_type` | Attribute | `1` for counts; `0` for cumulative counts | Python int | Scalar |
 | `local_expert_start` | Attribute | Start `s` of the local physical-expert range | Python int | Scalar |
 | Return value | Output | N/A; updates the load in place | None | N/A |
+
+### copy_expert_tiles
+
+During asynchronous EPLB on Ascend 950, each program copies one 128 KiB tile from the receive buffer to a live expert on the current stream. The pinned CPU int64 table `[2, rows, tiles]` holds source and destination addresses. Only disjoint, unpadded packed FP4 expert lists and their scales qualify. Partial tiles, repeated destinations and graph capture use the upstream copy path.
 
 ## Constraints
 

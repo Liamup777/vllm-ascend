@@ -1,11 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from unittest.mock import patch
+
 import pytest
 import torch
+import torch_npu
+from vllm.distributed.eplb import rebalance_execute
 
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
+from vllm_ascend.distributed.eplb.eplb_communicator import _group_receive_buffers
 from vllm_ascend.distributed.eplb.tensor_ops import EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend, record_expert_tokens
+from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
+from vllm_ascend.ops.triton import eplb
+from vllm_ascend.patch.platform import patch_eplb
+from vllm_ascend.quantization.nz import fp4_packed_nz
 
 
 @pytest.mark.parametrize(
@@ -89,3 +99,36 @@ def test_record_expert_blocks(count, group_list_type, count_dtype, load_dtype):
     enabled.fill_(False)
     record_expert_tokens(tokens, load, enabled, group_list_type, start)
     torch.testing.assert_close(load.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP4), reason="Requires MXFP4"
+)
+def test_packed_expert_copy_rows():
+    spec = fp4_packed_nz()
+    src = []
+    for shape, cast in [((512, 512), spec), ((1024, 64, 2), None)]:
+        view = EplbExpertTensorList(nz_cast_spec=cast)
+        for _ in range(17):
+            tensor = torch.randint(256, shape, dtype=torch.uint8).npu()
+            view.append(cast.cast(tensor) if cast else tensor)
+        src.append(view)
+    dst = [torch.empty_like(view) for view in src]
+    buffers, _ = _group_receive_buffers(src, [dst])
+    patch_eplb._patch_copy_rows()
+    rows = list(range(16))
+    # One repeated source, one untouched destination and one ordered overwrite.
+    sources = [16, 16, *rows[:14]]
+    for d, s in zip(dst, src):
+        d[16].copy_(s[15])
+    with patch.object(eplb, "_EPLB_COPY_KERNEL", wraps=eplb._EPLB_COPY_KERNEL) as launch:
+        rebalance_execute.copy_rows(dst, rows, buffers[0], sources)
+        launch.assert_called_once()
+        for d, s in zip(dst, src):
+            for tensor, index in zip(d, [*sources, 15]):
+                assert torch.equal(
+                    torch_npu.npu_format_cast(tensor, 2).cpu(), torch_npu.npu_format_cast(s[index], 2).cpu()
+                )
+        rebalance_execute.copy_rows(dst, [0, *rows[:-1]], buffers[0], rows)
+        launch.assert_called_once()
+        assert torch.equal(dst[1][0].cpu(), src[1][1].cpu())

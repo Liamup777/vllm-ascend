@@ -10,23 +10,27 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
+from weakref import ref
 
 import numpy as np
 import torch
 import torch.distributed as dist
 import torch_npu
 from torch.distributed import P2POp, ProcessGroup, batch_isend_irecv
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed.eplb.eplb_communicator import (
     EplbCommunicator,
     TorchDistGlooStagedEplbCommunicator,
 )
 from vllm.distributed.utils import is_weak_contiguous
 from vllm.logger import logger
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.quantization.nz import NzCastSpec
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
+from vllm_ascend.quantization.nz import NzCastSpec, fp4_packed_nz
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
@@ -222,8 +226,119 @@ def _group_receive_buffers(
         if layout not in layouts:
             layouts[layout] = _allocate_receive_buffer(layer_views)
             group_buffers.append(layouts[layout])
-        buffers_by_layer.append(layouts[layout])
+        buffers_by_layer.append(PackedExpertBuffer.bind(layouts[layout], layer_views))
     return buffers_by_layer, group_buffers
+
+
+# On Ascend 950, uploading a table for 16 copies costs more than it saves.
+_MIN_BATCH_COPIES = 32
+
+
+class PackedExpertBuffer(list[Any]):
+    """Share a receive buffer's tensors while binding tile addresses to one layer."""
+
+    @classmethod
+    def bind(cls, buffer: Sequence[Any], weights: Sequence[Any]) -> Sequence[Any]:
+        # Grouping already checked shape, dtype, strides and cast recipes.
+        specs = _view_cast_specs(weights)
+        if not HAS_TRITON or not any(specs) or not all(isinstance(v, list) for v in (*buffer, *weights)):
+            return buffer
+        first = weights[0][0]
+        if first.device.type != "npu" or not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP4):
+            return buffer
+        if any(spec is not None and spec != fp4_packed_nz() for spec in specs):
+            return buffer
+
+        # Importing ops during communicator module initialization creates a cycle.
+        from vllm_ascend.ops.triton.eplb import COPY_TILE_BYTES, prepare_eplb_copy
+
+        slots = len(weights[0])
+        if slots * len(weights) < _MIN_BATCH_COPIES:
+            return buffer
+        intervals = []
+        for src, dst in zip(buffer, weights):
+            size = dst[0].nbytes
+            if not size or size % COPY_TILE_BYTES or len(dst) != slots:
+                return buffer
+            # Each expert has independent storage. Never copy padding or reinterpret NZ layouts.
+            fmt = _npu_storage_format(dst[0])
+            if fmt is None:
+                return buffer
+            for tensor in (*src, *dst):
+                if (
+                    tensor.device != first.device
+                    or tensor.dtype != torch.uint8
+                    or not tensor.is_contiguous()
+                    or tensor.storage_offset() != 0
+                    or _npu_storage_format(tensor) != fmt
+                ):
+                    return buffer
+                try:
+                    if torch_npu.get_storage_size(tensor) != size:
+                        return buffer
+                except (RuntimeError, TypeError):
+                    return buffer
+                ptr = tensor.data_ptr()
+                intervals.append((ptr, ptr + size))
+        intervals.sort()
+        if any(end > start for (_, end), (start, _) in zip(intervals, intervals[1:])):
+            return buffer
+
+        config = get_current_vllm_config_or_none()
+        if config is None or config.model_config.enforce_eager:
+            prepare_eplb_copy(first.device)
+        return cls(buffer, weights, COPY_TILE_BYTES)
+
+    def __init__(self, buffer: Sequence[Any], weights: Sequence[Any], tile_bytes: int):
+        super().__init__(buffer)
+        self._device = weights[0][0].device
+        self._slots = len(weights[0])
+        self._bindings = [
+            (v[0].shape, getattr(v, "nz_cast_spec", None), [(ref(t), t.data_ptr()) for t in v])
+            for v in (*buffer, *weights)
+        ]
+        # Expand only once. Every program copies a full tile within one expert allocation.
+        counts = [v[0].nbytes // tile_bytes for v in weights]
+        views = np.repeat(np.arange(len(counts)), counts)
+        offsets = np.concatenate([np.arange(n) for n in counts]) * tile_bytes
+        bases = np.array([[ptr for _, ptr in rows] for _, _, rows in self._bindings], dtype=np.int64)
+        bases = bases.reshape(2, len(weights), self._slots).transpose(0, 2, 1)
+        self._tiles = np.ascontiguousarray(bases[:, :, views] + offsets)
+
+    def try_copy(self, dst: Sequence[Any], dst_rows: list[int], src_rows: list[int]) -> bool:
+        """Decline before submission if the selected slots no longer match registration."""
+        count = len(dst_rows)
+        if len(self) != len(dst) or len(self) * 2 != len(self._bindings):
+            return False
+        if count * len(self) < _MIN_BATCH_COPIES or count != len(src_rows):
+            return False
+        # Multiple targets may read one source. Repeated writes require serial ordering.
+        rows = src_rows + dst_rows
+        if len(set(dst_rows)) != count or min(rows) < 0 or max(rows) >= self._slots:
+            return False
+        if torch.npu.current_device() != self._device.index or torch.npu.is_current_stream_capturing():
+            return False
+        for i, view in enumerate((*self, *dst)):
+            shape, spec, bindings = self._bindings[i]
+            if len(view) != self._slots or getattr(view, "nz_cast_spec", None) != spec:
+                return False
+            for row in src_rows if i < len(self) else dst_rows:
+                tensor = view[row]
+                original, ptr = bindings[row]
+                if tensor is not original() or tensor.data_ptr() != ptr or tensor.shape != shape:
+                    return False
+                if tensor.dtype != torch.uint8 or not tensor.is_contiguous():
+                    return False
+
+        from vllm_ascend.ops.triton.eplb import copy_expert_tiles
+
+        # The pinned allocator keeps each snapshot alive until its asynchronous upload completes.
+        host = torch.empty((2, count, self._tiles.shape[2]), dtype=torch.int64, device="cpu", pin_memory=True)
+        src_ptrs, dst_ptrs = host.numpy()
+        self._tiles[0].take(src_rows, axis=0, out=src_ptrs)
+        self._tiles[1].take(dst_rows, axis=0, out=dst_ptrs)
+        copy_expert_tiles(host, self._device)
+        return True
 
 
 def _map_buffer_cast_specs(

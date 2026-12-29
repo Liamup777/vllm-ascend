@@ -226,15 +226,18 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.current_platform`
 #   2. `vllm.distributed.eplb.eplb_state._move_to_workspace`
+#   3. `vllm.distributed.eplb.rebalance_execute.copy_rows`
 #    Why:
 #       Upstream EPLB owns the Model Runner V2 control plane, but its platform
 #       capability check excludes NPU. Its async workspace move also has no
-#       downstream callback after a per-layer map commit.
+#       downstream callback after a per-layer map commit. Non-CUDA copies
+#       submit each expert row separately without a platform hook.
 #    How:
 #       Expose EPLB capability only inside vllm.config.parallel and refresh the
 #       Ascend lookup after an async layer commit. Router behavior and load
 #       scope are owned by downstream instances rather than patched upstream
 #       classes; upstream torch.distributed communication runs over HCCL.
+#       Batch only registered packed FP4 rows selected by move_from_buffer.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/49700
 #    Related RFC:

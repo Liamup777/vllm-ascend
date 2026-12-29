@@ -40,7 +40,9 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMoERouter
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.router_factory import create_ascend_fused_moe_router
@@ -222,10 +224,12 @@ def _ascend_FusedMoE(
     )
     _adapt_eplb_router(runner.router, enable_eplb)
     if enable_eplb:
-        from vllm_ascend.ops.triton.eplb import _EPLB_MAP_KERNEL
+        from vllm_ascend.ops.triton.eplb import _EPLB_COPY_KERNEL, _EPLB_MAP_KERNEL
 
         # The model runner holds its JIT registry window during construction.
         _EPLB_MAP_KERNEL.register_warmup(num_experts, top_k)
+        if HAS_TRITON and get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP4):
+            _EPLB_COPY_KERNEL.register_warmup()
     return runner
 
 

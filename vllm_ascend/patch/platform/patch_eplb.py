@@ -20,6 +20,7 @@ from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb import async_worker as _async_worker
 from vllm.distributed.eplb import eplb_communicator as _eplb_communicator
 from vllm.distributed.eplb import eplb_state as _eplb_state
+from vllm.distributed.eplb import rebalance_execute as _rebalance_execute
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import routed_experts as _routed_experts
 from vllm.model_executor.model_loader import base_loader as _base_loader
@@ -32,6 +33,7 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from vllm_ascend.distributed.eplb.eplb_communicator import (
     AscendGlooEplbCommunicator,
     AscendHixlEplbCommunicator,
+    PackedExpertBuffer,
 )
 from vllm_ascend.distributed.eplb.eplb_state import (
     ASYNC_EPLB_CYCLE_COMMITTED_LOG,
@@ -998,6 +1000,23 @@ def _patch_static_weight_loading() -> None:
         _default_loader.compute_eplb_local_expert_ids = _compute_eplb_local_expert_ids
 
 
+def _patch_copy_rows() -> None:
+    # TODO(vllm#49702): use the platform copy hook once upstream exposes it.
+    # Keep move_from_buffer in charge of selecting rows and resolving replicas.
+    original = _rebalance_execute.copy_rows
+    if getattr(original, _PATCH_MARKER, False):
+        return
+
+    @wraps(original)
+    def _copy_rows(dst, dst_rows, src, src_rows):
+        if isinstance(src, PackedExpertBuffer) and src.try_copy(dst, dst_rows, src_rows):
+            return
+        return original(dst, dst_rows, src, src_rows)
+
+    setattr(_copy_rows, _PATCH_MARKER, True)
+    _rebalance_execute.copy_rows = _copy_rows
+
+
 def _patch_async_move_to_workspace() -> None:
     base_state = _eplb_state.EplbState.model_state_cls
     if getattr(base_state._move_to_workspace, _PATCH_MARKER, False):
@@ -1014,5 +1033,6 @@ _patch_initial_expert_layout()
 _patch_communicator_factory()
 _patch_explicit_transfer_execution()
 _patch_changed_layer_transfer()
+_patch_copy_rows()
 _patch_async_move_to_workspace()
 _patch_static_weight_loading()

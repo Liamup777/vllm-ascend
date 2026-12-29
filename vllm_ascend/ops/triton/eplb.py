@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
 
 import torch
@@ -197,3 +198,51 @@ def record_expert_tokens_triton(
         group_list_type=group_list_type,
         BLOCK_SIZE=block_size,
     )
+
+
+COPY_TILE_BYTES = 128 * 1024
+
+
+@triton.jit
+def _eplb_copy_kernel(ptrs, TILE_BYTES: tl.constexpr):
+    pid = tl.program_id(0)
+    src = tl.load(ptrs + pid).to(tl.pointer_type(tl.uint8))
+    dst = tl.load(ptrs + pid + tl.num_programs(0)).to(tl.pointer_type(tl.uint8))
+    offsets = tl.arange(0, TILE_BYTES)
+    data = tl.load(src + offsets, cache_modifier=".cg")
+    tl.store(dst + offsets, data, cache_modifier=".cg")
+
+
+class _EplbCopyKernel(AscendTritonJitKernel[int]):
+    kernel = _eplb_copy_kernel
+
+    def get_warmup_keys(self) -> list[int]:
+        return [COPY_TILE_BYTES]
+
+    def warmup_inputs(self, compile_key: int) -> dict[str, Any]:
+        return dict(ptrs=TritonWarmupTensor(torch.int64), tiles=1, TILE_BYTES=compile_key)
+
+    @kernel_launcher
+    def __call__(self, ptrs: torch.Tensor, tiles: int, TILE_BYTES: int) -> LaunchSpec:
+        return (tiles,), {}
+
+
+_EPLB_COPY_KERNEL = _EplbCopyKernel()
+
+
+def copy_expert_tiles(host: torch.Tensor, device: torch.device) -> None:
+    """Copy disjoint 128 KiB tiles from a pinned [2, rows, tiles] address table on the current stream."""
+    ptrs = host.to(device, non_blocking=True)
+    _EPLB_COPY_KERNEL(ptrs, host.numel() // 2, COPY_TILE_BYTES)
+
+
+@cache
+def prepare_eplb_copy(device: torch.device) -> None:
+    # Eager workers skip the runner's registry. A compile-only warmup leaves
+    # the first runtime launch on the critical path of the first rearrangement.
+    # Both scratch tiles are owned and used on the same stream.
+    with torch.npu.device(device):
+        scratch = torch.zeros((2, COPY_TILE_BYTES), dtype=torch.uint8, device=device)
+        host = torch.empty((2, 1, 1), dtype=torch.int64, device="cpu", pin_memory=True)
+        host.numpy()[:, 0, 0] = (scratch[0].data_ptr(), scratch[1].data_ptr())
+        copy_expert_tiles(host, device)

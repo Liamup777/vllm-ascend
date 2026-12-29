@@ -45,6 +45,20 @@ def _without_any_hixl_binding():
         yield
 
 
+def test_copy_rows_only_intercepts_registered_buffers(monkeypatch):
+    upstream = patch_eplb._rebalance_execute
+    fallback = MagicMock(spec=[])
+    monkeypatch.setattr(upstream, "copy_rows", fallback)
+    patch_eplb._patch_copy_rows()
+    patch_eplb._patch_copy_rows()
+    src = MagicMock(spec=patch_eplb.PackedExpertBuffer)
+    src.try_copy.side_effect = [True, False]
+    for buffer in (src, src, []):
+        upstream.copy_rows([], [1], buffer, [0])
+    assert src.try_copy.call_count == 2
+    assert fallback.call_count == 2
+
+
 def test_parallel_and_vllm_config_keep_upstream_validation():
     with (
         _npu_parallel_config_platform(),
