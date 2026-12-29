@@ -9,7 +9,8 @@ On Ascend that loop pays full dispatcher and aclnn submission overhead for
 every row, runs at a fraction of HBM bandwidth on ``FRACTAL_NZ`` weights, and
 can hit the ``torch_npu`` stacked-NZ slot-0 overwrite defect.
 
-This module decouples layout safety checks from execution backends:
+For packed FP4, the communicator can validate disjoint expert allocations
+once and register per-layer descriptors. Other calls use the general plan:
 
 1. Validate per-view physical contiguity (covering stacked ND, tile-aligned
    ``FRACTAL_NZ``, and ``EplbExpertTensorList`` views) and detect any WAR/WAW
@@ -24,21 +25,30 @@ import importlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+from weakref import ref
 
+import numpy as np
 import torch
 import torch_npu
+from vllm.utils.torch_utils import PIN_MEMORY
 
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.triton.copy_rows import (
     BYTES_PER_UINT64,
     can_launch_triton_copy_rows,
+    launch_packed_copy_rows,
     launch_triton_copy_rows,
+    split_u64_chunks,
 )
+from vllm_ascend.quantization.nz import fp4_packed_nz
 
 CopyBackend = Literal["auto", "triton", "sdma", "serial"]
 FallbackCopyFn = Callable[[Sequence[Any], list[int], Sequence[Any], list[int]], None]
 
 # Direction code shared with csrc/torch_binding.cpp::swap_blocks_batch.
 _DIRECTION_D2D = 2
+# Four 32 KiB iterations per program balance the large weights and small scales.
+_REGISTERED_CHUNK_BYTES = 128 * 1024
 
 
 @dataclass(frozen=True)
@@ -138,6 +148,111 @@ def _is_raw_copy_row_pair(
 def _is_u64_aligned(src_ptr: int, dst_ptr: int, nbytes: int) -> bool:
     mask = BYTES_PER_UINT64 - 1
     return ((src_ptr | dst_ptr | nbytes) & mask) == 0
+
+
+class RegisteredExpertBuffer(list[Any]):
+    """Bind a shared receive buffer to one layer's packed FP4 destinations."""
+
+    @classmethod
+    def bind(cls, buffer: Sequence[Any], weights: Sequence[Any]) -> Sequence[Any]:
+        # The communicator already matched shapes, strides, dtypes and cast recipes.
+        if (
+            not weights
+            or len(buffer) != len(weights)
+            or not all(isinstance(v, list) and v for v in (*buffer, *weights))
+        ):
+            return buffer
+        specs = [getattr(v, "nz_cast_spec", None) for v in weights]
+        if not any(specs) or not is_npu_view(weights[0]) or not can_launch_triton_copy_rows():
+            return buffer
+        if not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP4):
+            return buffer
+        if any(spec is not None and spec != fp4_packed_nz() for spec in specs):
+            return buffer
+
+        # A matching recipe alone does not prove that raw bytes cover the physical
+        # allocation. Check every slot, including the shared receive buffer.
+        device = weights[0][0].device
+        slots = len(weights[0])
+        intervals = []
+        for src, dst, spec in zip(buffer, weights, specs):
+            first = dst[0]
+            if len(src) != slots or len(dst) != slots or getattr(src, "nz_cast_spec", None) != spec:
+                return buffer
+            if not first.nbytes or first.nbytes % BYTES_PER_UINT64:
+                return buffer
+            tensors = (*src, *dst)
+            for t in tensors:
+                ptr = t.data_ptr()
+                if (
+                    t.device != device
+                    or t.dtype != torch.uint8
+                    or t.shape != first.shape
+                    or not t.is_contiguous()
+                    or t.storage_offset() != 0
+                    or ptr % BYTES_PER_UINT64
+                ):
+                    return buffer
+                intervals.append((ptr, ptr + t.nbytes))
+            try:
+                fmt = _npu_format(first)
+                if any(not _storage_matches_logical(t) or _npu_format(t) != fmt for t in tensors):
+                    return buffer
+            except (RuntimeError, TypeError):
+                # Some torch_npu versions cannot describe every internal format.
+                return buffer
+        intervals.sort()
+        if any(end > start for (_, end), (start, _) in zip(intervals, intervals[1:])):
+            return buffer
+        return cls(buffer, weights)
+
+    def __init__(self, buffer: Sequence[Any], weights: Sequence[Any]):
+        super().__init__(buffer)
+        self._device = weights[0][0].device
+        self._slots = len(weights[0])
+        self._bindings = [
+            (v[0].shape, getattr(v, "nz_cast_spec", None), [(ref(t), t.data_ptr()) for t in v])
+            for v in (*buffer, *weights)
+        ]
+        # Slot-major order lets one gather select every view of an expert.
+        src = [t.data_ptr() for row in zip(*buffer) for t in row]
+        dst = [t.data_ptr() for row in zip(*weights) for t in row]
+        sizes = [v[0].nbytes for v in weights] * self._slots
+        chunks = split_u64_chunks(src, dst, sizes, _REGISTERED_CHUNK_BYTES)
+        self._chunks = np.asarray(chunks, dtype=np.int64).reshape(3, self._slots, -1)
+
+    def try_copy(self, dst: Sequence[Any], dst_rows: list[int], src_rows: list[int]) -> bool:
+        # Repeated sources are safe. Repeated writes require the original row order.
+        rows = src_rows + dst_rows
+        if len(self) * 2 != len(self._bindings) or len(self) != len(dst) or len(dst_rows) != len(src_rows):
+            return False
+        if not rows or len(set(dst_rows)) != len(dst_rows) or min(rows) < 0 or max(rows) >= self._slots:
+            return False
+        if torch.npu.current_device() != self._device.index or torch.npu.is_current_stream_capturing():
+            return False
+        for i, view in enumerate((*self, *dst)):
+            shape, spec, bindings = self._bindings[i]
+            if len(view) != self._slots or getattr(view, "nz_cast_spec", None) != spec:
+                return False
+            for row in src_rows if i < len(self) else dst_rows:
+                t = view[row]
+                original, ptr = bindings[row]
+                if t is not original() or t.data_ptr() != ptr or t.shape != shape:
+                    return False
+                if t.dtype != torch.uint8 or not t.is_contiguous() or t.storage_offset() != 0:
+                    return False
+
+        # An asynchronous upload must not share mutable scratch space with the next call.
+        host = torch.empty(
+            (3, len(dst_rows), self._chunks.shape[2]), dtype=torch.int64, device="cpu", pin_memory=PIN_MEMORY
+        )
+        src_ptrs, dst_ptrs, sizes = host.numpy()
+        # Indices are in bounds. NumPy's default 'raise' mode buffers the output.
+        self._chunks[0].take(src_rows, axis=0, out=src_ptrs, mode="clip")
+        self._chunks[1].take(dst_rows, axis=0, out=dst_ptrs, mode="clip")
+        sizes[:] = self._chunks[2, 0]
+        launch_packed_copy_rows(host, self._device)
+        return True
 
 
 def _has_address_hazard(
@@ -390,6 +505,13 @@ def npu_copy_rows(
         _run_serial_copy(list(zip(dst, src)), dst_rows, src_rows, fallback=fallback)
         return
 
+    if isinstance(src, RegisteredExpertBuffer) and backend in ("auto", "triton"):
+        # A stale binding or an unsafe stream must not retry raw pointers through
+        # the general planner, even for the scales sharing this registration.
+        if not src.try_copy(dst, dst_rows, src_rows):
+            _run_serial_copy(list(zip(dst, src)), dst_rows, src_rows, fallback=fallback)
+        return
+
     plan = build_row_copy_plan(dst, dst_rows, src, src_rows)
     remaining_fallback = list(plan.fallback_views)
 
@@ -404,7 +526,7 @@ def npu_copy_rows(
                 plan.aligned_nbytes,
                 plan.device,
             )
-        elif plan.warmup_ptr is not None and not plan.unaligned_src_ptrs and not remaining_fallback:
+        elif plan.warmup_ptr is not None and dst is src and dst_rows == src_rows:
             # EplbState.add_model() invokes copy_rows(w, [0], w, [0]) at startup
             # to pre-compile the kernel. Issue a single 8-byte self-copy so the
             # Triton kernel compiles at init without moving an entire expert row.
@@ -414,6 +536,7 @@ def npu_copy_rows(
                 [BYTES_PER_UINT64],
                 plan.device,
             )
+            return
         if plan.unaligned_src_ptrs and not _run_sdma_copy(
             plan.unaligned_src_ptrs,
             plan.unaligned_dst_ptrs,

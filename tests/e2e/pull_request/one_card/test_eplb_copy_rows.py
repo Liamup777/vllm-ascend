@@ -3,19 +3,18 @@
 
 """Single-card NPU precision tests for Ascend EPLB ``copy_rows``."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch_npu
 
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
+from vllm_ascend.distributed.eplb import copy_rows
 from vllm_ascend.distributed.eplb.copy_rows import build_row_copy_plan, npu_copy_rows
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
+from vllm_ascend.quantization.nz import fp4_packed_nz
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
-
-
-def _serial_copy(dst, dst_rows, src, src_rows):
-    for d, s in zip(dst, src):
-        for i, j in zip(dst_rows, src_rows):
-            d[i].copy_(s[j], non_blocking=True)
 
 
 def _stacked_nd(num_views: int, num_rows: int, shape: tuple[int, ...], dtype: torch.dtype):
@@ -50,7 +49,8 @@ def test_stacked_nd_multi_view_and_duplicate_source_rows(backend):
     dst_rows = [0, 2, 4]
     src_rows = [3, 1, 3]  # duplicate source row 3 mimics redundant expert copy
 
-    _serial_copy(ref, dst_rows, src, src_rows)
+    for expected, source in zip(ref, src):
+        expected[dst_rows] = source[src_rows]
     npu_copy_rows(dst, dst_rows, src, src_rows, backend=backend)
     torch.npu.synchronize()
 
@@ -96,19 +96,35 @@ def test_expert_tensor_list_nz_bitwise_matches_serial(internal_format_enabled, b
     src = EplbExpertTensorList(
         [_nz_tensor(shape, torch.full(shape, i + 10, dtype=torch.uint8)) for i in range(num_rows)]
     )
-    ref = EplbExpertTensorList([t.clone() for t in dst])
-
-    _serial_copy([ref], [0, 3], [src], [2, 1])
     npu_copy_rows([dst], [0, 3], [src], [2, 1], backend=backend)
-    torch.npu.synchronize()
+    for tensor, value in zip(dst, [12, 1, 2, 11]):
+        got = torch_npu.npu_format_cast(tensor, ACL_FORMAT_FRACTAL_ND).cpu()
+        assert torch.equal(got, torch.full_like(got, value))
 
-    for got, want in zip(dst, ref):
-        torch.testing.assert_close(
-            torch_npu.npu_format_cast(got, ACL_FORMAT_FRACTAL_ND).cpu(),
-            torch_npu.npu_format_cast(want, ACL_FORMAT_FRACTAL_ND).cpu(),
-            rtol=0,
-            atol=0,
-        )
+
+@pytest.mark.skipif(
+    not copy_rows.can_launch_triton_copy_rows()
+    or not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP4),
+    reason="Requires Triton and MXFP4",
+)
+def test_registered_fp4_and_scales_share_one_launch(internal_format_enabled):
+    spec = fp4_packed_nz()
+    weights = EplbExpertTensorList(
+        (spec.cast(torch.randint(256, (1024, 256), dtype=torch.uint8).npu()) for _ in range(3)), spec
+    )
+    scales = EplbExpertTensorList(torch.randint(256, (128, 64), dtype=torch.uint8).npu() for _ in range(3))
+    src = [weights, scales]
+    dst = [torch.empty_like(view) for view in src]
+    buffer = copy_rows.RegisteredExpertBuffer.bind(src, dst)
+    assert isinstance(buffer, copy_rows.RegisteredExpertBuffer)
+    with patch.object(copy_rows, "launch_packed_copy_rows", wraps=copy_rows.launch_packed_copy_rows) as launch:
+        npu_copy_rows(dst, [2, 0, 1], buffer, [1, 2, 1])
+        launch.assert_called_once()
+    for target, source in zip(dst, src):
+        for got, row in zip(target, [2, 1, 1]):
+            actual = torch_npu.npu_format_cast(got, ACL_FORMAT_FRACTAL_ND).cpu()
+            expected = torch_npu.npu_format_cast(source[row], ACL_FORMAT_FRACTAL_ND).cpu()
+            assert torch.equal(actual, expected)
 
 
 def test_padded_nz_and_transposed_views_fall_back_safely(internal_format_enabled):

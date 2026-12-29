@@ -226,7 +226,9 @@
 #       Ascend lookup after an async layer commit. Router behavior and load
 #       scope are owned by downstream instances rather than patched upstream
 #       classes; upstream torch.distributed communication runs over HCCL.
-#       On NPU, `copy_rows` validates per-view physical contiguity (supporting
+#       Async EPLB registers disjoint packed FP4 weights and scales per layer
+#       and gathers their descriptors for a single Triton copy. Otherwise
+#       `copy_rows` validates per-view physical contiguity (supporting
 #       stacked ND, tile-aligned FRACTAL_NZ, and `EplbExpertTensorList`) and
 #       dispatches qualifying 8-byte aligned row pairs to a single Ascend
 #       Triton AIV chunked uint64 copy launch (falling back to SDMA

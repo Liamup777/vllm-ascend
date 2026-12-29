@@ -26,6 +26,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.distributed.eplb.copy_rows import RegisteredExpertBuffer
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
@@ -222,7 +223,8 @@ def _group_receive_buffers(
         if layout not in layouts:
             layouts[layout] = _allocate_receive_buffer(layer_views)
             group_buffers.append(layouts[layout])
-        buffers_by_layer.append(layouts[layout])
+        # Layers can share the receive tensors, but their writeback addresses differ.
+        buffers_by_layer.append(RegisteredExpertBuffer.bind(layouts[layout], layer_views))
     return buffers_by_layer, group_buffers
 
 

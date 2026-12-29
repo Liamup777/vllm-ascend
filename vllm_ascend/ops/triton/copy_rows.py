@@ -9,8 +9,8 @@ import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import PIN_MEMORY
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
-from vllm_ascend.utils import is_310p
 
 BYTES_PER_UINT64 = 8
 # 4096 * 8B = 32 KB per tile fits Ascend 128 KB / 192 KB UB with ping-pong buffering.
@@ -22,17 +22,17 @@ _MAX_CHUNKS = 512
 
 @triton.jit
 def _batch_copy_u64_kernel(
-    src_ptrs,
-    dst_ptrs,
-    n_elems_arr,
+    descriptors,
     BLOCK_ELEMS: tl.constexpr,
 ):
     """Copy one 8-byte aligned chunk per program using uint64 vector loads/stores."""
     pid = tl.program_id(0)
 
-    src_addr = tl.load(src_ptrs + pid)
-    dst_addr = tl.load(dst_ptrs + pid)
-    n_elems = tl.load(n_elems_arr + pid)
+    # One base pointer keeps the JIT alignment key independent of the row count.
+    count = tl.num_programs(0)
+    src_addr = tl.load(descriptors + pid)
+    dst_addr = tl.load(descriptors + count + pid)
+    n_elems = tl.load(descriptors + 2 * count + pid)
 
     # Keep pointer_type casts outside the copy loop so triton-ascend's
     # PtrOffsetInfo::AxisInfo analysis can track loop induction offsets.
@@ -48,7 +48,7 @@ def _batch_copy_u64_kernel(
 
 def can_launch_triton_copy_rows() -> bool:
     """Return whether the Ascend Triton batch row copy kernel can run here."""
-    return bool(HAS_TRITON and not is_310p())
+    return HAS_TRITON and get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY)
 
 
 def _resolve_vectorcore_num() -> int:
@@ -94,25 +94,27 @@ def partition_u64_chunks(
     target_chunks = min(_MAX_CHUNKS, max(num_tasks, cores * _CHUNKS_PER_CORE))
     raw_chunk_bytes = (total_bytes + target_chunks - 1) // target_chunks
     chunk_bytes = max(_BLOCK_BYTES, _align_up(raw_chunk_bytes, _BLOCK_BYTES))
+    return split_u64_chunks(src_ptrs, dst_ptrs, nbytes, chunk_bytes)
 
+
+def split_u64_chunks(
+    src_ptrs: Sequence[int],
+    dst_ptrs: Sequence[int],
+    nbytes: Sequence[int],
+    chunk_bytes: int,
+) -> tuple[list[int], list[int], list[int]]:
+    """Split aligned rows without crossing expert allocation boundaries."""
+    if chunk_bytes <= 0 or chunk_bytes % BYTES_PER_UINT64:
+        raise ValueError("Chunk size must be a positive multiple of 8 bytes")
     chunk_srcs: list[int] = []
     chunk_dsts: list[int] = []
     chunk_elems: list[int] = []
     for src, dst, size in zip(src_ptrs, dst_ptrs, nbytes):
-        if size <= 0:
-            continue
-        if size <= chunk_bytes:
-            chunk_srcs.append(src)
-            chunk_dsts.append(dst)
-            chunk_elems.append(size // BYTES_PER_UINT64)
-            continue
-        offset = 0
-        while offset < size:
+        for offset in range(0, size, chunk_bytes):
             part = min(chunk_bytes, size - offset)
             chunk_srcs.append(src + offset)
             chunk_dsts.append(dst + offset)
             chunk_elems.append(part // BYTES_PER_UINT64)
-            offset += part
 
     return chunk_srcs, chunk_dsts, chunk_elems
 
@@ -130,29 +132,18 @@ def launch_triton_copy_rows(
         nbytes,
         _resolve_vectorcore_num(),
     )
-    num_chunks = len(chunk_srcs)
-    if num_chunks == 0:
+    if not chunk_srcs:
         return
-
-    # Pack all three int64 tables into one host tensor so metadata reaches the
-    # device in a single async H2D copy. Explicitly pin device="cpu" so an
-    # ambient default device cannot redirect host table construction.
     packed_cpu = torch.tensor(
-        chunk_srcs + chunk_dsts + chunk_elems,
+        (chunk_srcs, chunk_dsts, chunk_elems),
         dtype=torch.int64,
         device="cpu",
+        pin_memory=PIN_MEMORY and device.type != "cpu",
     )
-    if PIN_MEMORY and device.type != "cpu":
-        packed_cpu = packed_cpu.pin_memory()
-    packed_dev = packed_cpu.to(device=device, non_blocking=True)
+    launch_packed_copy_rows(packed_cpu, device)
 
-    src_dev = packed_dev[:num_chunks]
-    dst_dev = packed_dev[num_chunks : 2 * num_chunks]
-    elems_dev = packed_dev[2 * num_chunks :]
 
-    _batch_copy_u64_kernel[(num_chunks,)](
-        src_dev,
-        dst_dev,
-        elems_dev,
-        BLOCK_ELEMS=_BLOCK_ELEMS,
-    )
+def launch_packed_copy_rows(descriptors: torch.Tensor, device: torch.device) -> None:
+    """Upload contiguous source, destination and uint64 count tables together."""
+    packed = descriptors.to(device=device, non_blocking=True)
+    _batch_copy_u64_kernel[(packed.numel() // 3,)](packed, BLOCK_ELEMS=_BLOCK_ELEMS)
